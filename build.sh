@@ -12,6 +12,7 @@ app="$stage/$name"
 mkdir -p "$app/Contents/"{MacOS,Resources} "$stage/AppIcon.iconset"
 /usr/bin/plutil -lint Resources/{Info,Entitlements}.plist
 /bin/cp Resources/Info.plist "$app/Contents/Info.plist"
+/bin/cp Resources/Appreciation.jpg "$app/Contents/Resources/Appreciation.jpg"
 /usr/bin/xcrun swift Tools/Icon.swift "$stage/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 /usr/bin/xcrun swiftc -parse-as-library -swift-version 6 -target arm64-apple-macos26.0 \

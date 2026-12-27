@@ -158,7 +158,7 @@ struct BubbleFace: View {
         case .recording, .example: Meter(levels: levels)
         case .finishing: Image(systemName: "ellipsis.circle")
         case .copied, .written: Image(systemName: "checkmark.circle.fill")
-        case .info: Image(systemName: "info.circle")
+        case .info, .weChatReview: Image(systemName: "info.circle")
         case .warning: Image(systemName: "exclamationmark.circle.fill")
         }
     }
@@ -183,7 +183,17 @@ struct BubbleFace: View {
                 indicator.font(.system(size: 15, weight: .medium))
                 Text(state.title).font(.system(size: 13, weight: .semibold))
                 Spacer(minLength: 8)
-                if !hint.isEmpty {
+                if state.phase == .weChatReview {
+                    Button { feedback.clicked(.copy) } label: {
+                        Label("复制全文", systemImage: "doc.on.doc")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(Color.seafoam.opacity(0.15), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("如果微信没有显示文字，可复制后手动粘贴")
+                } else if !hint.isEmpty {
                     Text(hint)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white.opacity(0.65))
@@ -203,7 +213,7 @@ struct BubbleFace: View {
                 }
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: state.phase == .weChatReview ? .contain : .combine)
     }
 
     var body: some View {
@@ -253,6 +263,8 @@ private final class BubbleHost: NSHostingView<BubbleFace> {
         guard last?.phase.offersActions == true else { return nil }
         return ActionTargets(frame: panel.frame)
     }
+
+    var reviewText: String? { last?.phase == .weChatReview ? last?.text : nil }
 
     func action(at point: CGPoint) -> ReleaseAction {
         let action = targets?.resolve(point) ?? .copy

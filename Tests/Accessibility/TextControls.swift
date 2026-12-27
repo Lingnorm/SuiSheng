@@ -1,6 +1,11 @@
 import AppKit
 import WebKit
 
+/// A custom composer with keyboard handling but no public text-field role.
+private final class OpaqueComposer: NSTextView {
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+}
+
 /// Target of the separate Accessibility test process. All text is local to
 /// this disposable window. No browser, document, network or microphone.
 @MainActor final class TextControls: NSObject, NSApplicationDelegate {
@@ -8,9 +13,21 @@ import WebKit
                                   styleMask: [.titled], backing: .buffered, defer: false)
     private var view: NSView?
     private var web: WKWebView?
+    private let paste = NSMenuItem(title: "粘贴", action: nil, keyEquivalent: "v")
     private let sample = "前🙂后"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let bar = NSMenu()
+        let app = NSMenuItem()
+        app.submenu = NSMenu(title: "测试")
+        bar.addItem(app)
+        let edit = NSMenuItem()
+        let submenu = NSMenu(title: "编辑")
+        submenu.autoenablesItems = false
+        submenu.addItem(paste)
+        edit.submenu = submenu
+        bar.addItem(edit)
+        NSApp.mainMenu = bar
         window.title = "随声 · 写入测试"
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -40,6 +57,10 @@ import WebKit
             (window.firstResponder as? NSTextView)?.setSelectedRange(.init(location: 0, length: 0))
             return "ready"
         }
+        if command == "disablePaste" {
+            paste.isEnabled = false
+            return "ready"
+        }
         let rect = window.contentView!.bounds.insetBy(dx: 10, dy: 15)
         if command.hasPrefix("web") {
             if web == nil {
@@ -60,6 +81,8 @@ import WebKit
             else { return "invalid" }
             _ = try await web.evaluateJavaScript("""
                 var current = document.getElementById('\(command)');
+                if (current.isContentEditable) { current.textContent = "前🙂后"; }
+                else if (current.type !== "password") { current.value = "前🙂后"; }
                 current.focus();
                 if (current.setSelectionRange) { current.setSelectionRange(1,3); }
                 else {
@@ -71,6 +94,11 @@ import WebKit
         } else {
             view?.removeFromSuperview()
             switch command {
+            case "composer":
+                paste.isEnabled = true
+                let control = OpaqueComposer(frame: rect)
+                control.string = sample
+                view = control
             case "button":
                 let button = NSButton(title: "只读按钮", target: nil, action: nil)
                 button.frame = rect

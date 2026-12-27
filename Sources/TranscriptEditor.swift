@@ -44,9 +44,11 @@ private final class EditorPanel: NSPanel {
     private let panel: EditorPanel
     private let field = NSTextView()
     private let confirm = NSButton(title: "复制", target: nil, action: nil)
+    private let writeButton = NSButton(title: "写入", target: nil, action: nil)
     private let discard = NSButton(title: "取消", target: nil, action: nil)
     private let note = NSTextField(labelWithString: "")
     var onCommit: (String) -> Void = { _ in }
+    var onWritten: (String, WriteOutcome) -> Void = { _, _ in }
     var onCancel: () -> Void = {}
     private var originalEmpty = false
     private var partial = false
@@ -55,6 +57,11 @@ private final class EditorPanel: NSPanel {
     private var pending: (text: String, select: Bool)?
     private var revision = 0
     private(set) var isEditing = false
+    private var originalFocus = InputFocus.noTarget
+    private var canWriteBack = false
+    private var writing = false
+    private var validation: Task<Void, Never>?
+    private var submission: Task<Void, Never>?
 
     struct InsertionPoint: Equatable {
         let range: NSRange
@@ -71,13 +78,13 @@ private final class EditorPanel: NSPanel {
     }
 
     func canDictate(at point: CGPoint) -> Bool {
-        guard isEditing, pending == nil, !dictating else { return false }
+        guard isEditing, pending == nil, !dictating, !writing else { return false }
         if !panel.isKeyWindow, panel.frame.contains(point) { bringForward() }
         return insertionPoint != nil
     }
 
     override init() {
-        let size = NSSize(width: 390, height: 199)
+        let size = NSSize(width: 462, height: 211)
         panel = EditorPanel(contentRect: .init(origin: .zero, size: size),
                             styleMask: [.titled, .closable, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -98,7 +105,7 @@ private final class EditorPanel: NSPanel {
 
         let root = NSView(frame: NSRect(origin: .zero, size: size))
         panel.contentView = root
-        let scroll = NSScrollView(frame: NSRect(x: 14, y: 52, width: 362, height: 136))
+        let scroll = NSScrollView(frame: NSRect(x: 14, y: 52, width: size.width - 28, height: size.height - 63))
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.hasHorizontalScroller = false
@@ -144,22 +151,25 @@ private final class EditorPanel: NSPanel {
         root.addSubview(note)
         discard.target = self
         discard.action = #selector(cancel)
-        discard.bezelStyle = .rounded
-        discard.frame = NSRect(x: 219, y: 10, width: 75, height: 32)
-        root.addSubview(discard)
         confirm.target = self
         confirm.action = #selector(commit)
-        confirm.frame = NSRect(x: 300, y: 10, width: 76, height: 32)
-        confirm.bezelStyle = .rounded
-        confirm.bezelColor = NSColor(red: 0.028, green: 0.49, blue: 0.405, alpha: 1)
         confirm.keyEquivalent = "\r"
         confirm.keyEquivalentModifierMask = [.command]
-        confirm.toolTip = "复制编辑后的文字（⌘↩）"
-        root.addSubview(confirm)
+        writeButton.target = self
+        writeButton.action = #selector(writeBack)
+        writeButton.isEnabled = false
+        for (i, button) in [discard, confirm, writeButton].enumerated() {
+            button.bezelStyle = .rounded
+            button.frame = NSRect(x: 217 + CGFloat(i) * 79, y: 10, width: 73, height: 32)
+            root.addSubview(button)
+        }
     }
 
-    func present(_ text: String, at point: CGPoint, incomplete: Bool = false, unconfirmedWrite: Bool = false) {
+    func present(_ text: String, at point: CGPoint, incomplete: Bool = false,
+                 unconfirmedWrite: Bool = false, focus: InputFocus = .noTarget) {
+        if isEditing { dismiss() }
         isEditing = true
+        originalFocus = focus
         originalEmpty = text.isEmpty
         partial = incomplete
         self.unconfirmedWrite = unconfirmedWrite
@@ -174,10 +184,11 @@ private final class EditorPanel: NSPanel {
         field.setSelectedRange(caret)
         bringForward()
         field.scrollRangeToVisible(caret)
+        watchDestination()
     }
 
     func bringForward() {
-        guard isEditing else { return }
+        guard isEditing, !writing else { return }
         #if !TESTING
         panel.makeKeyAndOrderFront(nil)
         #endif
@@ -187,6 +198,11 @@ private final class EditorPanel: NSPanel {
     func dismiss() {
         guard isEditing else { return }
         isEditing = false
+        stopValidation()
+        submission?.cancel()
+        submission = nil
+        writing = false
+        originalFocus = .noTarget
         dictating = false
         pending = nil
         panel.orderOut(nil)
@@ -199,6 +215,16 @@ private final class EditorPanel: NSPanel {
         return false
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        // Two WeChat conversations can share one window. We cannot prove
+        // which conversation is focused again after the user leaves us.
+        if !writing && originalFocus.destination?.isWeChat == true {
+            originalFocus = .noTarget
+            stopValidation()
+            updateButtons()
+        }
+    }
+
     func textDidChange(_ notification: Notification) {
         revision &+= 1
         updateButtons()
@@ -206,7 +232,30 @@ private final class EditorPanel: NSPanel {
 
     func setDictating(_ active: Bool) {
         dictating = active
+        watchDestination()
         updateButtons()
+    }
+
+    private func stopValidation() {
+        validation?.cancel()
+        validation = nil
+        canWriteBack = false
+    }
+
+    private func watchDestination() {
+        stopValidation()
+        guard isEditing, !dictating, !writing, let destination = originalFocus.destination else { return }
+        validation = Task { [weak self] in
+            while !Task.isCancelled {
+                let valid = await destination.isCurrent()
+                guard let self, !Task.isCancelled else { return }
+                if valid != self.canWriteBack {
+                    self.canWriteBack = valid
+                    self.updateButtons()
+                }
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            }
+        }
     }
 
     /// Never replace a selection the user made while the recognizer was
@@ -233,7 +282,18 @@ private final class EditorPanel: NSPanel {
 
     private func updateButtons() {
         let empty = field.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        confirm.isEnabled = !dictating && (!empty || pending != nil)
+        confirm.isEnabled = !dictating && !writing && (!empty || pending != nil)
+        writeButton.isEnabled = canWriteBack && !dictating && !writing && !empty && pending == nil && !field.hasMarkedText()
+        writeButton.bezelColor = writeButton.isEnabled ? NSColor(red: 0.028, green: 0.49, blue: 0.405, alpha: 1) : nil
+        if originalFocus.access == .needsPermission {
+            writeButton.toolTip = WriteAccess.needsPermission.help
+        } else if !canWriteBack {
+            writeButton.toolTip = "打开编辑前的输入框或光标位置不可用"
+        } else if originalFocus.destination?.isWeChat == true {
+            writeButton.toolTip = "写入原微信窗口，请核对输入框内容"
+        } else {
+            writeButton.toolTip = "将整份草稿写入原来的光标位置或替换选区"
+        }
         confirm.title = pending == nil ? "复制" : "插入"
         confirm.toolTip = pending == nil ? "复制编辑后的文字（⌘↩）" : "在新光标位置插入这段听写（⌘↩）"
         discard.toolTip = dictating || pending != nil ? "只取消本段听写（Esc）" : "放弃本次编辑（Esc）"
@@ -247,13 +307,15 @@ private final class EditorPanel: NSPanel {
             note.stringValue = originalEmpty ? "未听清，可长按中键重试" : "输入文字或长按中键续写"
         } else if partial {
             note.stringValue = "识别未完成，请核对后复制"
+        } else if originalFocus.destination?.isWeChat == true && canWriteBack {
+            note.stringValue = "微信兼容写入 · 请核对输入框"
         } else {
             note.stringValue = "长按中键续写 · ⌘↩ 复制"
         }
     }
 
     @objc func commit() {
-        guard isEditing, !dictating, !field.hasMarkedText() else { return }
+        guard isEditing, !dictating, !writing, !field.hasMarkedText() else { return }
         if let pending {
             bringForward()
             receive(pending.text, at: insertionPoint, select: pending.select)
@@ -263,8 +325,38 @@ private final class EditorPanel: NSPanel {
         onCommit(field.string)
     }
 
+    @objc func writeBack() {
+        guard isEditing, !dictating, !writing, pending == nil, !field.hasMarkedText(),
+              canWriteBack, let destination = originalFocus.destination else { return }
+        let text = field.string
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let handoff = destination.isWeChat ? WeChatInput.Handoff() : nil
+        writing = true
+        stopValidation()
+        updateButtons()
+        // Give keyboard focus back before dispatching any Unicode input.
+        // Keep the actual text and undo history intact until we know the result.
+        panel.orderOut(nil)
+        submission = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+            let outcome = await destination.isCurrent() && handoff?.unchanged != false && !Task.isCancelled
+                ? await destination.insert(text) : WriteOutcome.unconfirmed
+            guard let self, self.isEditing, !Task.isCancelled else { return }
+            self.submission = nil
+            self.writing = false
+            if outcome == .unconfirmed {
+                self.unconfirmedWrite = true
+                self.originalFocus = .noTarget
+                self.updateButtons()
+                self.bringForward()
+            } else {
+                self.onWritten(text, outcome)
+            }
+        }
+    }
+
     @objc func cancel() {
-        guard isEditing else { return }
+        guard isEditing, !writing else { return }
         if pending != nil {
             pending = nil
             updateButtons()
@@ -273,10 +365,12 @@ private final class EditorPanel: NSPanel {
         onCancel()
     }
 
-    #if TESTING
+    #if TESTING || FOCUS_TEST
     var testWindow: NSPanel { panel }
     var testField: NSTextView { field }
     var testCanConfirm: Bool { confirm.isEnabled }
+    var testCanWrite: Bool { writeButton.isEnabled }
+    var testIsWriting: Bool { writing }
     var testNote: String { note.stringValue }
     var testPending: String? { pending?.text }
     #endif

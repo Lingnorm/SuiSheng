@@ -170,7 +170,7 @@ enum DictationFailure: LocalizedError, Equatable, Sendable {
 
 enum CaptureTrigger: Equatable, Sendable { case middle, menu }
 enum OverlayPhase: Equatable, Sendable {
-    case preparing, recording, finishing, copied, written, info, warning, example
+    case preparing, recording, finishing, copied, written, weChatReview, info, warning, example
     var offersActions: Bool { self == .preparing || self == .recording || self == .example }
 }
 
@@ -181,5 +181,5 @@ struct BubbleState: Equatable, Sendable {
     var hint = ""
     var trigger: CaptureTrigger?
     var writeAccess: WriteAccess = .noTarget
-    var clickable: Bool { phase.offersActions && trigger != nil }
+    var clickable: Bool { (phase.offersActions && trigger != nil) || phase == .weChatReview }
 }

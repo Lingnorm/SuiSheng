@@ -19,7 +19,11 @@ private actor FixtureInput {
         case .noTarget: return .noTarget
         case .available:
             let expected = identity
-            return .editable { [self] text in await write(text, expected: expected) }
+            return .editable(WriteDestination(
+                isWeChat: false,
+                isCurrent: { [self] in await identity == expected },
+                insert: { [self] text in await write(text, expected: expected) ? .confirmed : .unconfirmed }
+            ))
         }
     }
 
@@ -32,6 +36,17 @@ private actor FixtureInput {
 
 extension Suite {
     static func editorChecks() async throws {
+        let controller = ApplicationController()
+        let menu = NSMenu()
+        controller.menuNeedsUpdate(menu)
+        check(menu.items.filter { $0.title == "关于我" && $0.action != nil }.count == 1, "one About entry in menu")
+        check(AboutView.slogan == "我们的工作将写在Mac的历史上，但是我现在急需 ¥6吃一张鸡蛋灌饼。", "exact original slogan")
+        let picture = NSImage(contentsOfFile: "Resources/Appreciation.jpg")
+        check(picture?.isValid == true, "appreciation code resource is readable")
+        check(WeChatInput.supports("com.tencent.xinWeChat") && WeChatInput.supports("com.tencent.xinWeChat.dual"),
+              "WeChat bundle IDs")
+        check(!WeChatInput.supports(nil) && !WeChatInput.supports("com.tencent.xinWeChat.helper"),
+              "no fallback outside the supported apps")
         let unauthorized = FocusedInput(frontmost: { fatalError("queried an app without permission") },
                                         trusted: { false })
         let denied = await unauthorized.probe()
@@ -45,6 +60,9 @@ extension Suite {
         let editor = TranscriptEditor()
         let original = "甲🙂乙\n保持原文"
         editor.present(original, at: .init(x: 420, y: 315))
+        check(!editor.testCanWrite, "no original focus leaves write disabled")
+        editor.writeBack()
+        check(editor.isEditing && !editor.testIsWriting, "disabled click keeps the draft")
         let field = editor.testField
         field.setSelectedRange(.init(location: 1, length: 2))
         let point = editor.insertionPoint
@@ -73,6 +91,54 @@ extension Suite {
         check(editor.insertionPoint == nil, "read-only local editor")
         editor.dismiss()
         check(editor.insertionPoint == nil && !editor.isEditing && field.string.isEmpty, "close erases draft")
+        try await draftDestinations()
+    }
+
+    private static func draftDestinations() async throws {
+        let editor = TranscriptEditor()
+        let input = FixtureInput()
+        let anchor = CGPoint(x: 400, y: 290)
+        let draft = "这是一份修改后的草稿。"
+        await input.change(.available)
+        editor.present(draft, at: anchor, focus: await input.probe())
+        try await wait("original field available to editor") { editor.testCanWrite }
+        let buttons = editor.testWindow.contentView!.subviews.compactMap { $0 as? NSButton }
+        check(buttons.map(\.title) == ["取消", "复制", "写入"], "three distinct buttons in draft")
+        check(buttons.allSatisfy { $0.frame.minY == 10 && $0.frame.maxX <= editor.testWindow.frame.width },
+              "draft buttons aligned within window")
+        editor.testField.selectAll(nil)
+        editor.testField.insertText("   ", replacementRange: editor.testField.selectedRange())
+        check(!editor.testCanWrite && !editor.testCanConfirm, "blank draft cannot be written or copied")
+        editor.testField.selectAll(nil)
+        editor.testField.insertText(draft, replacementRange: editor.testField.selectedRange())
+        check(editor.testCanWrite, "typing enables write when target is still valid")
+        _ = editor.receive("待插入", at: nil, select: false)
+        check(!editor.testCanWrite, "resolve a pending segment before submitting a draft")
+        editor.cancel()
+        await input.change(.available)
+        try await wait("different input disables draft write") { !editor.testCanWrite }
+        check(editor.isEditing && editor.testCanConfirm, "changed destination leaves copy available")
+        editor.present(draft, at: anchor, focus: await input.probe())
+        try await wait("fresh draft has a target") { editor.testCanWrite }
+        editor.writeBack()
+        await input.change(.noTarget)
+        try await wait("focus vanished at click") { !editor.testIsWriting }
+        check(editor.isEditing && editor.testField.string == draft && !editor.testCanWrite &&
+              editor.testNote.contains("未确认写入"), "failed write restores draft and prevents duplicates")
+        await input.change(.available)
+        editor.present(draft, at: anchor, focus: await input.probe())
+        try await wait("ready before lock") { editor.testCanWrite }
+        editor.writeBack()
+        editor.dismiss()
+        try await Task.sleep(for: .milliseconds(110))
+        let writes = await input.writes
+        check(writes.isEmpty && !editor.isEditing, "dismiss before target handoff prevents submission")
+        let chat = WriteDestination(isWeChat: true, isCurrent: { true }, insert: { _ in .requestedInWeChat })
+        editor.present(draft, at: anchor, focus: .editable(chat))
+        try await wait("WeChat editor indication") { editor.testNote.contains("微信") && editor.testCanWrite }
+        editor.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+        check(!editor.testCanWrite, "leaving the editor invalidates a window-only WeChat target")
+        editor.dismiss()
     }
 
     static func writingIntegration(engine: SpeechEngine, samples: [AnalyzerInput], expected: String) async throws {
@@ -148,6 +214,26 @@ extension Suite {
         let afterChange = await input.writes
         check(afterChange == all && board.changeCount == before, "never redirect to another control")
         editor.cancel()
+
+        begin()
+        try await wait("choose destination before editing") { bubble.testState?.writeAccess == .available }
+        source.send(samples)
+        dictation.release(at: bubble.targets!.edit.center)
+        try await wait("write back from editor") { dictation.status == .editing && editor.testCanWrite }
+        editor.testField.selectAll(nil)
+        editor.testField.insertText("改过的第一行。\n", replacementRange: editor.testField.selectedRange())
+        begin()
+        check(!editor.testCanWrite, "no submission while supplement is recording")
+        source.send(samples)
+        dictation.release(at: anchor)
+        try await wait("still bound after editor dictation") { dictation.status == .editing && editor.testCanWrite }
+        editor.writeBack()
+        editor.commit()
+        editor.writeBack()
+        try await wait("write edited text exactly once") { dictation.status == .idle }
+        let updatedWrites = await input.writes
+        check(updatedWrites == all + ["改过的第一行。\n" + expected], "full edited and supplemented draft delivered once")
+        check(board.changeCount == before && bubble.testState?.phase == .written, "write from editor leaves clipboard alone")
 
         await input.change(.needsPermission)
         begin()
@@ -225,5 +311,15 @@ extension Suite {
         dictation.cancel(silent: true)
         check(dictation.status == .idle && !editor.isEditing && editor.testField.string.isEmpty, "screen lock clears active supplement")
         check(board.changeCount == before + 1 && bubble.testState == nil, "screen lock leaves clipboard alone")
+
+        bubble.show(.init(phase: .weChatReview, title: "请核对微信输入框", text: combined))
+        check(board.changeCount == before + 1 && !bubble.testPanel.ignoresMouseEvents,
+              "WeChat review is clickable and leaves clipboard intact")
+        bubble.onAction(.copy)
+        bubble.onAction(.copy)
+        check(board.changeCount == before + 2 && board.string(forType: .string) == combined,
+              "optional recovery copies all text once")
+        check(bubble.reviewText == nil && bubble.testPanel.ignoresMouseEvents, "recovery expires after copy")
+        bubble.hide()
     }
 }

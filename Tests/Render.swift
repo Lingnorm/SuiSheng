@@ -51,6 +51,9 @@ import SwiftUI
         panel.hover(at: panel.targets!.write.center)
         try await Task.sleep(for: .milliseconds(80))
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("write.png"))
+        panel.show(.init(phase: .weChatReview, title: "请核对微信输入框", text: "请把明天下午的会议改到星期五。"))
+        try await Task.sleep(for: .milliseconds(80))
+        try save(panel.testPanel.contentView!, directory.appendingPathComponent("wechat.png"))
         panel.begin(at: CGPoint(x: 300, y: NSScreen.main!.visibleFrame.maxY - 8))
         panel.show(states[0])
         panel.hover(at: panel.targets!.edit.center)
@@ -62,5 +65,12 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(100))
         try save(editor.testWindow.contentView!, directory.appendingPathComponent("editor.png"))
         editor.dismiss()
+        let about = AboutWindow(pictureURL: URL(fileURLWithPath: "Resources/Appreciation.jpg")).testWindow
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            about.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(100))
+            let file = appearance == .aqua ? "about.png" : "about-dark.png"
+            try save(about.contentView!, directory.appendingPathComponent(file))
+        }
     }
 }

@@ -33,6 +33,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     private var action = ReleaseAction.copy
     private var focusTask: Task<Void, Never>?
     private var focus = InputFocus.noTarget
+    private var chatHandoff: WeChatInput.Handoff?
     private var writeAccess = WriteAccess.noTarget
     private var draftPoint: TranscriptEditor.InsertionPoint?
     private(set) var continuingDraft = false
@@ -50,7 +51,12 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         self.focusProbe = focusProbe
         self.sourceFactory = sourceFactory
         bubble.onAction = { [weak self] action in
-            self?.finish(action)
+            guard let self else { return }
+            if action == .copy, self.status == .idle, let text = self.bubble.reviewText {
+                self.copy(text)
+            } else {
+                self.finish(action)
+            }
         }
     }
 
@@ -108,11 +114,12 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
                 // The internal editor needs no Accessibility permission.
                 let input = continuingDraft ? .noTarget : await focusProbe()
                 guard let self, self.token == id, case .listening = self.status, !Task.isCancelled else { return }
+                let channelChanged = self.focus.destination?.isWeChat != input.destination?.isWeChat
                 self.focus = input
                 let access = continuingDraft
                     ? (self.editor?.insertionPoint == nil ? WriteAccess.noTarget : .available)
                     : input.access
-                if self.writeAccess != access {
+                if self.writeAccess != access || channelChanged {
                     self.writeAccess = access
                     self.display()
                 }
@@ -125,7 +132,8 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         switch status {
         case .idle, .editing: break
         case .listening(let trigger):
-            let hint = continuingDraft ? "松开插入 · 拖动选择" :
+            let hint = focus.destination?.isWeChat == true ? "微信兼容写入 · 请核对" :
+                continuingDraft ? "松开插入 · 拖动选择" :
                 (trigger == .middle ? "松开复制 · 拖动选择" : "菜单栏结束并复制")
             if receivedAudio || !latest.isEmpty {
                 bubble.show(.init(phase: .recording, title: continuingDraft ? "正在续写" : "正在听写",
@@ -159,6 +167,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         focusTask?.cancel()
         focusTask = nil
         self.action = action
+        if focus.destination?.isWeChat == true { chatHandoff = WeChatInput.Handoff() }
         if continuingDraft { draftPoint = editor?.insertionPoint }
         status = .finishing
         source?.end()
@@ -195,6 +204,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         focusTask?.cancel()
         focusTask = nil
         focus = .noTarget
+        chatHandoff = nil
         writeAccess = .noTarget
         source?.end()
         source = nil
@@ -209,6 +219,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
 
     private func complete(_ text: String, id: UUID) async {
         guard status == .finishing else { fail(.interrupted); return }
+        if chatHandoff?.unchanged == false { focus = .noTarget }
         if continuingDraft {
             let point = draftPoint
             let select = action == .edit
@@ -230,14 +241,12 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
             return
         }
         if action == .write {
-            var written = false
-            if case let .editable(insert) = focus { written = await insert(text) }
+            let result = await focus.destination?.insert(text) ?? .unconfirmed
             guard self.token == id, !Task.isCancelled else { return }
-            if written {
-                clear(cancelWorker: false)
-                bubble.show(.init(phase: .written, title: "已写入", text: text), dismissAfter: 1.2)
-            } else {
+            if result == .unconfirmed {
                 openEditor(text, incomplete: false, unconfirmedWrite: true)
+            } else {
+                finishWriting(text, result: result)
             }
             return
         }
@@ -246,17 +255,33 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     }
 
     private func openEditor(_ text: String, incomplete: Bool, unconfirmedWrite: Bool = false) {
+        // Hold the chosen external field across local edits and any number of
+        // additional dictations. Never retry an ambiguous write automatically.
+        let original = unconfirmedWrite || chatHandoff?.unchanged == false ? InputFocus.noTarget : focus
         clear(cancelWorker: incomplete, next: .editing)
         bubble.hide()
         let editor = self.editor ?? TranscriptEditor()
         self.editor = editor
         editor.onCancel = { [weak self] in self?.cancel() }
+        editor.onWritten = { [weak self] text, result in
+            guard let self, self.status == .editing else { return }
+            self.finishWriting(text, result: result)
+        }
         editor.onCommit = { [weak self] text in
             guard let self, self.status == .editing else { return }
             self.clear(cancelWorker: false)
             self.copy(text)
         }
-        editor.present(text, at: bubble.anchor, incomplete: incomplete, unconfirmedWrite: unconfirmedWrite)
+        editor.present(text, at: bubble.anchor, incomplete: incomplete, unconfirmedWrite: unconfirmedWrite, focus: original)
+    }
+
+    private func finishWriting(_ text: String, result: WriteOutcome) {
+        clear(cancelWorker: false)
+        if result == .requestedInWeChat {
+            bubble.show(.init(phase: .weChatReview, title: "请核对微信输入框", text: text), dismissAfter: 5)
+        } else {
+            bubble.show(.init(phase: .written, title: "已写入", text: text), dismissAfter: 1.2)
+        }
     }
 
     private func copy(_ text: String) {

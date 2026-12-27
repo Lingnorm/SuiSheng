@@ -6,6 +6,7 @@ import AVFoundation
     private let mouse = MouseMonitor()
     private let dictation = Dictation(bubble: BubbleController())
     private var settings: SettingsWindow?
+    private var about: AboutWindow?
     private var item: NSStatusItem!
     private var exampleTask: Task<Void, Never>?
 
@@ -69,6 +70,8 @@ import AVFoundation
     private func configureApplicationMenu() {
         let main = NSMenu()
         let application = NSMenu()
+        application.addItem(withTitle: "关于我", action: #selector(showAbout), keyEquivalent: "").target = self
+        application.addItem(.separator())
         application.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         application.addItem(withTitle: "退出随声", action: #selector(quit), keyEquivalent: "q").target = self
         let top = NSMenuItem()
@@ -146,7 +149,13 @@ import AVFoundation
         }
         menu.addItem(.separator())
         add("设置…", "gearshape", #selector(showSettings), ",")
+        add("关于我", "person.crop.circle", #selector(showAbout))
         add("退出随声", "power", #selector(quit), "q")
+    }
+
+    @objc private func showAbout() {
+        if about == nil { about = AboutWindow() }
+        about?.show()
     }
 
     @objc private func showSettings() {

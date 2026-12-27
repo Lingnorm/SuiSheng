@@ -1,11 +1,27 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
-/// An enabled button holds a single destination. Finishing a recording must
-/// never redirect text to an app or control that became active in the meantime.
+enum WriteOutcome: Sendable, Equatable {
+    case confirmed, requestedInWeChat, unconfirmed
+}
+
+/// Capture the original destination before either the recognizer or editor
+/// finishes. Validation and insertion always refer to that same snapshot.
+struct WriteDestination: Sendable {
+    let isWeChat: Bool
+    let isCurrent: @Sendable () async -> Bool
+    let insert: @Sendable (String) async -> WriteOutcome
+}
+
 enum InputFocus: Sendable {
     case needsPermission, noTarget
-    case editable(@Sendable (String) async -> Bool)
+    case editable(WriteDestination)
+
+    var destination: WriteDestination? {
+        if case .editable(let destination) = self { return destination }
+        return nil
+    }
 
     var access: WriteAccess {
         switch self {
@@ -23,11 +39,16 @@ typealias FocusProbe = @Sendable () async -> InputFocus
 actor FocusedInput {
     private let frontmost: @Sendable () -> pid_t?
     private let trusted: @Sendable () -> Bool
+    private let isWeChat: @Sendable (pid_t) -> Bool
 
     init(frontmost: @escaping @Sendable () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
-         trusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() }) {
+         trusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() },
+         isWeChat: @escaping @Sendable (pid_t) -> Bool = {
+             WeChatInput.supports(NSRunningApplication(processIdentifier: $0)?.bundleIdentifier)
+         }) {
         self.frontmost = frontmost
         self.trusted = trusted
+        self.isWeChat = isWeChat
     }
 
     // The handle is opaque outside this actor. It is carried by a closure
@@ -35,27 +56,40 @@ actor FocusedInput {
     private struct Target: @unchecked Sendable {
         let pid: pid_t
         let element: AXUIElement
-        let range: NSRange
+        let range: NSRange?
         let useUnicode: Bool
+        var isWeChat: Bool { range == nil }
 
         func matches(_ other: Target) -> Bool {
-            pid == other.pid && CFEqual(element, other.element) && useUnicode == other.useUnicode
+            pid == other.pid && CFEqual(element, other.element) && useUnicode == other.useUnicode && isWeChat == other.isWeChat
         }
     }
 
     func probe() async -> InputFocus {
         guard trusted() else { return .needsPermission }
         guard !Task.isCancelled, let target = focused() else { return .noTarget }
-        return .editable { [self] text in await insert(text, into: target) }
+        return .editable(WriteDestination(isWeChat: target.isWeChat,
+            isCurrent: { [self] in await isCurrent(target) },
+            insert: { [self] text in await insert(text, into: target) }))
+    }
+
+    private func isCurrent(_ target: Target) -> Bool {
+        guard !Task.isCancelled, trusted(), frontmost() == target.pid,
+              let current = focused(), target.matches(current), target.range == current.range else { return false }
+        return !Task.isCancelled
     }
 
     private func focused() -> Target? {
-        guard let pid = frontmost(), pid > 0, pid != getpid() else { return nil }
+        guard !IsSecureEventInputEnabled(), let pid = frontmost(), pid > 0, pid != getpid() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.20)
         var object: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &object) == .success,
-              let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+        let result = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &object)
+        if isWeChat(pid), let window = WeChatInput.window(app: app, focus: object, result: result) {
+            guard pid == frontmost() else { return nil }
+            return Target(pid: pid, element: window, range: nil, useUnicode: true)
+        }
+        guard result == .success, let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
         let element = object as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.20)
 
@@ -104,36 +138,38 @@ actor FocusedInput {
         return NSRange(location: range.location, length: range.length)
     }
 
-    private func insert(_ text: String, into target: Target) async -> Bool {
-        guard !text.isEmpty, !Task.isCancelled, trusted(), let current = focused(),
-              target.matches(current), target.range == current.range, !Task.isCancelled else { return false }
+    private func insert(_ text: String, into current: Target) async -> WriteOutcome {
+        guard !text.isEmpty, isCurrent(current) else { return .unconfirmed }
         if current.useUnicode {
             // Some web controls acknowledge AXSelectedText but ignore the
             // replacement. Send one literal Unicode string to this PID only.
             guard let source = CGEventSource(stateID: .privateState),
                   let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return false }
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return .unconfirmed }
             let units = Array(text.utf16)
             for event in [down, up] {
                 event.flags = []
                 event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
             }
-            guard !Task.isCancelled, current.pid == frontmost() else { return false }
+            guard !Task.isCancelled, !IsSecureEventInputEnabled(), current.pid == frontmost() else { return .unconfirmed }
             down.postToPid(current.pid)
             up.postToPid(current.pid)
+            if current.isWeChat { return .requestedInWeChat }
         } else {
             guard AXUIElementSetAttributeValue(current.element, kAXSelectedTextAttribute as CFString,
-                                               text as CFString) == .success else { return false }
+                                               text as CFString) == .success else { return .unconfirmed }
         }
         // Verify the result without reading the document. Never replay an
         // ambiguous write, which could insert the same sentence twice.
-        let end = current.range.location.addingReportingOverflow(text.utf16.count)
-        guard !end.overflow else { return false }
+        guard let range = current.range else { return .unconfirmed }
+        let end = range.location.addingReportingOverflow(text.utf16.count)
+        guard !end.overflow else { return .unconfirmed }
         for delay in [0, 30, 65, 120] {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-            guard !Task.isCancelled, trusted(), let after = focused(), current.matches(after) else { return false }
-            if after.range == NSRange(location: end.partialValue, length: 0) { return true }
+            guard !Task.isCancelled, trusted(), frontmost() == current.pid, let after = focused(),
+                  current.matches(after) else { return .unconfirmed }
+            if after.range == NSRange(location: end.partialValue, length: 0) { return .confirmed }
         }
-        return false
+        return .unconfirmed
     }
 }
