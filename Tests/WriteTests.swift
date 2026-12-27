@@ -103,7 +103,7 @@ extension Suite {
         await input.change(.available)
         editor.present(draft, at: anchor, focus: await input.probe())
         try await wait("original field available to editor") { editor.testCanWrite }
-        let buttons = editor.testWindow.contentView!.subviews.compactMap { $0 as? NSButton }
+        let buttons = editor.testContent.subviews.compactMap { $0 as? NSButton }
         check(buttons.map(\.title) == ["取消", "复制", "写入"], "three distinct buttons in draft")
         check(buttons.allSatisfy { $0.frame.minY == 10 && $0.frame.maxX <= editor.testWindow.frame.width },
               "draft buttons aligned within window")
@@ -216,7 +216,12 @@ extension Suite {
         source.send(samples)
         bubble.onAction(.write)
         await input.change(.available)
-        try await wait("moved focus keeps transcript in editor") { dictation.status == .editing }
+        try await wait("moved focus keeps transcript without taking focus") { dictation.canRecover }
+        check(dictation.status == .idle && dictation.editor?.isEditing != true &&
+              bubble.reviewText == expected && bubble.testState?.phase == .writeReview &&
+              bubble.testState?.title == "未能写入", "nonactivating recovery for a changed field")
+        bubble.onAction(.edit)
+        try await wait("explicit edit restores transcript") { dictation.status == .editing }
         let editor = dictation.editor!
         check(editor.testNote.contains("未确认写入") && editor.testField.string == expected, "preserve whole result on write failure")
         let afterChange = await input.writes

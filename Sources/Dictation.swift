@@ -28,7 +28,18 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     private var worker: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var token: UUID?
-    private var latest = ""
+    private var speech = ""
+    private var marks = ManualPunctuation()
+    private var ending: PunctuationMark?
+    private var latest: String { rendered(speech) }
+    private var retainedDraft: (text: String, incomplete: Bool)?
+    var canRecover: Bool { status == .idle && retainedDraft != nil }
+
+    private func rendered(_ text: String) -> String {
+        let marked = marks.applying(to: text)
+        guard let ending else { return marked }
+        return ManualPunctuation.ending(marked, with: ending)
+    }
     private var receivedAudio = false
     private var action = ReleaseAction.copy
     private var focusTask: Task<Void, Never>?
@@ -52,8 +63,16 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         self.sourceFactory = sourceFactory
         bubble.onAction = { [weak self] action in
             guard let self else { return }
-            if action == .copy, self.status == .idle, let text = self.bubble.reviewText {
+            if case .punctuate(let mark) = action, case .listening = self.status {
+                // A click keeps the microphone open. Drag-and-release is
+                // handled separately in finish, against the final transcript.
+                self.marks.choose(mark, after: self.speech)
+                self.display()
+            } else if action == .copy, self.status == .idle, let text = self.bubble.reviewText {
+                self.retainedDraft = nil
                 self.copy(text)
+            } else if action == .edit, self.canRecover {
+                self.recoverDraft()
             } else {
                 self.finish(action)
             }
@@ -70,7 +89,8 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         token = id
         action = .copy
         writeAccess = continuingDraft ? .available : .noTarget
-        latest = ""
+        retainedDraft = nil
+        speech = ""
         receivedAudio = false
         status = .listening(trigger)
         bubble.begin(at: point)
@@ -89,7 +109,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
             do {
                 let text = try await engine.transcribe(stream) { [weak self] text in
                     guard let self, self.token == id else { return }
-                    self.latest = text
+                    self.speech = text
                     self.display()
                 }
                 guard let self, self.token == id else { return }
@@ -138,10 +158,11 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
                 (trigger == .middle ? "松开复制 · 拖动选择" : "菜单栏结束并复制")
             if receivedAudio || !latest.isEmpty {
                 bubble.show(.init(phase: .recording, title: continuingDraft ? "正在续写" : "正在听写",
-                                  text: latest, hint: hint, trigger: trigger, writeAccess: writeAccess))
+                                  text: latest, hint: hint, trigger: trigger, writeAccess: writeAccess,
+                                  inDraft: continuingDraft))
             } else {
                 bubble.show(.init(phase: .preparing, title: "准备中", text: "正在开启麦克风…",
-                                  hint: hint, trigger: trigger, writeAccess: writeAccess))
+                                  hint: hint, trigger: trigger, writeAccess: writeAccess, inDraft: continuingDraft))
             }
         case .finishing:
             let title = continuingDraft || action == .write ? "正在写入" : (action == .edit ? "正在准备编辑" : "正在识别")
@@ -167,7 +188,12 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         guard action != .write || writeAccess == .available else { return }
         focusTask?.cancel()
         focusTask = nil
-        self.action = action
+        if case .punctuate(let mark) = action {
+            ending = mark
+            self.action = .copy
+        } else {
+            self.action = action
+        }
         if focus.destination?.isWeChat == true { chatHandoff = WeChatInput.Handoff() }
         if continuingDraft { draftPoint = editor?.insertionPoint }
         status = .finishing
@@ -213,19 +239,24 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         worker = nil
         watchdog?.cancel()
         watchdog = nil
-        latest = ""
+        speech = ""
+        marks = ManualPunctuation()
+        ending = nil
+        retainedDraft = nil
         receivedAudio = false
         status = next
     }
 
-    private func complete(_ text: String, id: UUID) async {
+    private func complete(_ recognized: String, id: UUID) async {
         guard status == .finishing else { fail(.interrupted); return }
+        let text = rendered(recognized)
+        let hasContent = Transcript.meaningful(text) || !marks.isEmpty || ending != nil
         if chatHandoff?.unchanged == false { focus = .noTarget }
         if continuingDraft {
             let point = draftPoint
             let select = action == .edit
             clear(cancelWorker: false, next: .editing)
-            if !Transcript.meaningful(text) {
+            if !hasContent {
                 bubble.show(.init(phase: .info, title: "没有听清", text: "原稿已保留，请重新长按中键"), dismissAfter: 1.5)
             } else if editor?.receive(text, at: point, select: select) == true {
                 bubble.hide()
@@ -235,7 +266,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
             return
         }
         if action == .edit { openEditor(text, incomplete: false); return }
-        guard Transcript.meaningful(text) else {
+        guard hasContent else {
             clear(cancelWorker: false)
             bubble.show(.init(phase: .info, title: "没有听清", text: "剪贴板未更改，请再试一次"),
                         dismissAfter: 2)
@@ -244,11 +275,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         if action == .write {
             let result = await focus.destination?.insert(text) ?? .unconfirmed
             guard self.token == id, !Task.isCancelled else { return }
-            if result == .unconfirmed {
-                openEditor(text, incomplete: false, unconfirmedWrite: true)
-            } else {
-                finishWriting(text, result: result)
-            }
+            finishWriting(text, result: result)
             return
         }
         clear(cancelWorker: false)
@@ -278,11 +305,26 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
 
     private func finishWriting(_ text: String, result: WriteOutcome) {
         clear(cancelWorker: false)
-        if result == .requestedInWeChat {
+        switch result {
+        case .requestedInWeChat:
             bubble.show(.init(phase: .weChatReview, title: "请核对微信输入框", text: text), dismissAfter: 5)
-        } else {
+        case .confirmed:
             bubble.show(.init(phase: .written, title: "已写入", text: text), dismissAfter: 1.2)
+        case .sentUnverified, .unconfirmed:
+            offerRecovery(text, title: result == .sentUnverified ? "请核对输入框" : "未能写入")
         }
+    }
+
+    // Keep just this failed attempt in memory until the next hold, explicit
+    // recovery, cancellation, screen lock, sleep or exit. No automatic replay.
+    private func offerRecovery(_ text: String, title: String, incomplete: Bool = false) {
+        retainedDraft = (text, incomplete)
+        bubble.show(.init(phase: .writeReview, title: title, text: text), dismissAfter: 8)
+    }
+
+    func recoverDraft() {
+        guard canRecover, let draft = retainedDraft else { return }
+        openEditor(draft.text, incomplete: draft.incomplete, unconfirmedWrite: !draft.incomplete)
     }
 
     private func copy(_ text: String) {
@@ -301,7 +343,13 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
             bubble.show(.init(phase: .warning, title: "原稿已保留", text: error.localizedDescription), dismissAfter: 2.6)
             return
         }
-        if status == .finishing, action == .edit || (action == .write && Transcript.meaningful(latest)) {
+        if status == .finishing, action == .write, Transcript.meaningful(latest) || !marks.isEmpty {
+            let draft = latest
+            clear(cancelWorker: true)
+            offerRecovery(draft, title: "识别未完成", incomplete: true)
+            return
+        }
+        if status == .finishing, action == .edit {
             openEditor(latest, incomplete: true)
             return
         }

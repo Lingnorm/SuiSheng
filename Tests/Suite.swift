@@ -210,6 +210,7 @@ import Darwin
         check(board.string(forType: .string) == spoken, "no previous-session text leaked")
         try await dragIntegration(engine: engine, samples: samples, expected: spoken)
         try await writingIntegration(engine: engine, samples: samples, expected: spoken)
+        try await punctuationIntegration(engine: engine, samples: samples, expected: spoken)
         mouse.stop()
         bubble.hide()
     }
@@ -220,6 +221,7 @@ import Darwin
         app.setActivationPolicy(.accessory)
         gestures()
         layoutAndText()
+        manualMarks()
         targets()
         try await editorChecks()
         print("Static checks", passed)

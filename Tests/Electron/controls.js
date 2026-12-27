@@ -4,6 +4,7 @@ import {EditorState, EditorSelection} from '@codemirror/state'
 const content = document.getElementById('content')
 const elements = {
     field: '<input>', search: '<input type="search">', caret: '<input>', empty: '<input>',
+    deferred: '<textarea></textarea>', rerender: '<input>', discarded: '<input>',
     area: '<textarea></textarea>', readonly: '<input readonly>', disabled: '<input disabled>',
     areaRO: '<textarea readonly></textarea>', password: '<input type="password">',
     button: '<button>按钮</button>', page: '<div tabindex="0"></div>',
@@ -14,8 +15,9 @@ const elements = {
     richRO: '<div role="textbox" aria-readonly="true" tabindex="0"></div>',
     nested: '<div contenteditable="true"><b>前🙂后</b></div>'
 }
-let view, node, returns = 0
+let view, node, returns = 0, attempts = 0
 document.addEventListener('keydown', e => { if (e.key === 'Enter') returns++ })
+document.addEventListener('beforeinput', () => { attempts++ })
 
 function codeMirror(name) {
     const lines = name === 'cmLines', empty = name === 'cmEmpty'
@@ -38,6 +40,23 @@ function control(name) {
     if ('value' in node) node.value = text
     else if (name !== 'nested') node.textContent = text
     node.focus()
+    if (name === 'deferred') {
+        node.addEventListener('input', ({target}) => {
+            const end = target.selectionEnd
+            target.setSelectionRange(0, 0)
+            setTimeout(() => target.setSelectionRange(end, end), 340)
+        })
+    } else if (name === 'rerender') {
+        node.addEventListener('input', () => {
+            const next = node.cloneNode(false)
+            next.value = node.value
+            node.replaceWith(next)
+            node = next
+            next.focus()
+        })
+    } else if (name === 'discarded') {
+        node.addEventListener('beforeinput', event => event.preventDefault())
+    }
     if (node.setSelectionRange && !node.disabled) {
         node.setSelectionRange(1, name === 'caret' ? 1 : 3)
     } else if (node.isContentEditable && text.length) {
@@ -49,12 +68,14 @@ function control(name) {
 window.sample = name => {
     if (name === 'value') return JSON.stringify(view ? view.state.doc.toString() : node.value ?? node.innerText)
     if (name === 'returns') return String(returns)
+    if (name === 'attempts') return String(attempts)
     if (name === 'move') {
         if (view) view.dispatch({selection: {anchor: 0}})
         else node.setSelectionRange(0, 0)
         return 'ready'
     }
     view?.destroy()
+    attempts = 0
     view = null
     content.replaceChildren()
     if (name.startsWith('cm')) codeMirror(name)

@@ -43,9 +43,9 @@ struct AboutView: View {
             }
         }
         .padding(.horizontal, 18)
-        .padding(.top, 15)
+        .padding(.top, 47)
         .padding(.bottom, 18)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .floatingGlass(radius: 26)
     }
 }
 
@@ -56,8 +56,12 @@ struct AboutView: View {
         let host = NSHostingView(rootView: AboutView(picture: pictureURL.flatMap(NSImage.init(contentsOf:))))
         host.safeAreaRegions = []
         window = NSWindow(contentRect: .init(origin: .zero, size: host.fittingSize),
-                          styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+                          styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
         window.title = "关于我"
+        window.titlebarAppearsTransparent = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.titlebarSeparatorStyle = .none

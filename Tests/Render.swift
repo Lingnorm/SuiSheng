@@ -14,6 +14,10 @@ import SwiftUI
     }
 
     static func previews(in directory: URL) async throws {
+        // Offscreen cacheDisplay has no window-server backdrop. Exercise
+        // the same opaque variant used with Reduce Transparency instead.
+        FloatingGlass.opaquePreview = true
+        defer { FloatingGlass.opaquePreview = false }
         let suite = "local.suisheng.render-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -56,6 +60,13 @@ import SwiftUI
         panel.hover(at: panel.targets!.write.center)
         try await Task.sleep(for: .milliseconds(80))
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("write.png"))
+        panel.hover(at: panel.targets!.button(for: .question).center)
+        try await Task.sleep(for: .milliseconds(80))
+        try save(panel.testPanel.contentView!, directory.appendingPathComponent("mark.png"))
+        try save(panel.testPalette.contentView!, directory.appendingPathComponent("palette.png"))
+        panel.show(.init(phase: .writeReview, title: "请核对输入框", text: "请把明天下午的会议改到星期五。"))
+        try await Task.sleep(for: .milliseconds(80))
+        try save(panel.testPanel.contentView!, directory.appendingPathComponent("recovery.png"))
         panel.show(.init(phase: .weChatReview, title: "请核对微信输入框", text: "请把明天下午的会议改到星期五。"))
         try await Task.sleep(for: .milliseconds(80))
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("wechat.png"))
@@ -66,6 +77,7 @@ import SwiftUI
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("edit.png"))
         panel.hide()
         let editor = TranscriptEditor()
+        editor.testWindow.appearance = NSAppearance(named: .aqua)
         editor.present("请帮我把明天下午的会议改到星期五。", at: CGPoint(x: 540, y: 355))
         try await Task.sleep(for: .milliseconds(100))
         try save(editor.testWindow.contentView!, directory.appendingPathComponent("editor.png"))

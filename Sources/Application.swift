@@ -132,6 +132,9 @@ import AVFoundation
         menu.addItem(heading)
         switch dictation.status {
         case .idle:
+            if dictation.canRecover {
+                add("找回上次未确认的文字…", "doc.text", #selector(recoverDraft))
+            }
             if !model.paused, model.isReady {
                 add("开始听写", "mic", #selector(startFromMenu))
             }
@@ -179,6 +182,10 @@ import AVFoundation
     @objc private func startFromMenu() { start(.menu) }
     @objc private func finishFromMenu() { dictation.finish() }
     @objc private func editFromMenu() { dictation.finish(.edit) }
+    @objc private func recoverDraft() {
+        exampleTask?.cancel()
+        dictation.recoverDraft()
+    }
     @objc private func showEditor() { dictation.editor?.bringForward() }
     @objc private func cancelFromMenu() { mouse.reset(); dictation.cancel() }
     @objc private func quit() { NSApp.terminate(nil) }
@@ -216,14 +223,13 @@ import AVFoundation
         let bubble = dictation.bubble
         bubble.begin(at: NSEvent.mouseLocation)
         exampleTask = Task {
-            let line = "先点输入框，再拖到「写入」松开中键。"
+            let line = "明天一起去吃鸡蛋灌饼"
             let levels = [0.21, 0.56, 0.33, 0.88, 0.54, 0.16, 0.39]
             for i in 1...line.count {
                 guard !Task.isCancelled else { return }
                 let count = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? line.count : i
                 if count == i { bubble.meter(levels[i % levels.count]) }
-                bubble.show(.init(phase: .example, title: "浮窗预览", text: String(line.prefix(count)),
-                                  hint: "未开启麦克风"), dismissAfter: 2)
+                bubble.showExample(String(line.prefix(count)))
                 if count == line.count { return }
                 do { try await Task.sleep(for: .milliseconds(74)) } catch { return }
             }

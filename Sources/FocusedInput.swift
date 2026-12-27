@@ -3,7 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 
 enum WriteOutcome: Sendable, Equatable {
-    case confirmed, requestedInWeChat, unconfirmed
+    case confirmed, requestedInWeChat, unconfirmed, sentUnverified
 }
 
 /// Capture the original destination before either the recognizer or editor
@@ -233,20 +233,25 @@ actor FocusedInput {
             up.postToPid(current.pid)
             if current.isWeChat { return .requestedInWeChat }
         } else {
-            guard AXUIElementSetAttributeValue(current.element, kAXSelectedTextAttribute as CFString,
-                                               text as CFString) == .success else { return .unconfirmed }
+            let response = AXUIElementSetAttributeValue(current.element, kAXSelectedTextAttribute as CFString,
+                                                        text as CFString)
+            guard response == .success else { return response == .cannotComplete ? .sentUnverified : .unconfirmed }
         }
         // Verify the result without reading the document. Never replay an
         // ambiguous write, which could insert the same sentence twice.
-        guard let range = current.range else { return .unconfirmed }
+        guard let range = current.range else { return .sentUnverified }
         let count = text.utf16.count
         let end = range.location.addingReportingOverflow(count)
-        guard !end.overflow else { return .unconfirmed }
+        guard !end.overflow else { return .sentUnverified }
         let breaks = current.chromiumLength == nil ? 0 : text.utf16.count(where: { $0 == 10 })
-        for delay in [0, 30, 65, 120] {
+        // A web composer may briefly hide its selection or update it in the
+        // next render. Retry only the observation, never the input event.
+        for delay in [0, 30, 65, 120, 160, 220] {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-            guard !Task.isCancelled, trusted(), frontmost() == current.pid, let after = focused(),
-                  current.matches(after) else { return .unconfirmed }
+            guard !Task.isCancelled, trusted(), !IsSecureEventInputEnabled(), frontmost() == current.pid
+            else { return .sentUnverified }
+            guard let after = focused() else { continue }
+            guard current.matches(after) else { return .sentUnverified }
             if after.range == NSRange(location: end.partialValue, length: 0) { return .confirmed }
             // Chromium contenteditable can count block breaks in the total
             // length but omit them from the caret offset. Require both
@@ -257,6 +262,6 @@ actor FocusedInput {
                oldLength >= range.length, newLength >= count,
                newLength - count == oldLength - range.length { return .confirmed }
         }
-        return .unconfirmed
+        return .sentUnverified
     }
 }

@@ -84,12 +84,16 @@ private final class EditorPanel: NSPanel {
     }
 
     override init() {
-        let size = NSSize(width: 462, height: 211)
+        let size = NSSize(width: 462, height: 248)
         panel = EditorPanel(contentRect: .init(origin: .zero, size: size),
-                            styleMask: [.titled, .closable, .nonactivatingPanel],
+                            styleMask: [.titled, .closable, .nonactivatingPanel, .fullSizeContentView],
                             backing: .buffered, defer: false)
         super.init()
         panel.title = "编辑听写"
+        panel.titlebarAppearsTransparent = true
+        panel.titlebarSeparatorStyle = .none
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = false
@@ -104,19 +108,21 @@ private final class EditorPanel: NSPanel {
         panel.onCancel = { [weak self] in self?.cancel() }
 
         let root = NSView(frame: NSRect(origin: .zero, size: size))
-        panel.contentView = root
-        let scroll = NSScrollView(frame: NSRect(x: 14, y: 52, width: size.width - 28, height: size.height - 63))
+        let glass = NSGlassEffectView(frame: root.frame)
+        glass.style = .regular
+        glass.cornerRadius = 26
+        glass.contentView = root
+        panel.contentView = glass
+        let scroll = NSScrollView(frame: NSRect(x: 14, y: 54, width: size.width - 28, height: size.height - 96))
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.hasHorizontalScroller = false
         scroll.borderType = .noBorder
         scroll.drawsBackground = true
-        scroll.backgroundColor = .textBackgroundColor
+        scroll.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.63)
         scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 9
+        scroll.layer?.cornerRadius = 16
         scroll.layer?.masksToBounds = true
-        scroll.layer?.borderWidth = 1
-        scroll.layer?.borderColor = NSColor.gray.withAlphaComponent(0.26).cgColor
         field.frame = NSRect(origin: .zero, size: scroll.contentSize)
         field.minSize = NSSize(width: 0, height: scroll.contentSize.height)
         field.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -125,7 +131,7 @@ private final class EditorPanel: NSPanel {
         field.autoresizingMask = [.width]
         field.textContainer?.containerSize = .init(width: scroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
         field.textContainer?.widthTracksTextView = true
-        field.textContainerInset = .init(width: 7, height: 10)
+        field.textContainerInset = .init(width: 9, height: 12)
         field.isRichText = false
         field.importsGraphics = false
         field.isEditable = true
@@ -138,7 +144,7 @@ private final class EditorPanel: NSPanel {
         field.isContinuousSpellCheckingEnabled = false
         field.font = .systemFont(ofSize: 16)
         field.textColor = .textColor
-        field.backgroundColor = .textBackgroundColor
+        field.drawsBackground = false
         field.delegate = self
         field.setAccessibilityLabel("听写文字")
         scroll.documentView = field
@@ -147,7 +153,7 @@ private final class EditorPanel: NSPanel {
 
         note.frame = NSRect(x: 14, y: 16, width: 202, height: 18)
         note.font = .systemFont(ofSize: 12)
-        note.textColor = .secondaryLabelColor
+        note.textColor = .labelColor
         root.addSubview(note)
         discard.target = self
         discard.action = #selector(cancel)
@@ -159,7 +165,8 @@ private final class EditorPanel: NSPanel {
         writeButton.action = #selector(writeBack)
         writeButton.isEnabled = false
         for (i, button) in [discard, confirm, writeButton].enumerated() {
-            button.bezelStyle = .rounded
+            button.bezelStyle = .glass
+            button.tintProminence = button === writeButton ? .primary : .none
             button.frame = NSRect(x: 217 + CGFloat(i) * 79, y: 10, width: 73, height: 32)
             root.addSubview(button)
         }
@@ -286,6 +293,8 @@ private final class EditorPanel: NSPanel {
         let empty = field.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         confirm.isEnabled = !dictating && !writing && (!empty || pending != nil)
         writeButton.isEnabled = canWriteBack && !dictating && !writing && !empty && pending == nil && !field.hasMarkedText()
+        confirm.tintProminence = writeButton.isEnabled ? .none : .primary
+        writeButton.tintProminence = writeButton.isEnabled ? .primary : .none
         writeButton.bezelColor = writeButton.isEnabled ? NSColor(red: 0.028, green: 0.49, blue: 0.405, alpha: 1) : nil
         if originalFocus.access == .needsPermission {
             writeButton.toolTip = WriteAccess.needsPermission.help
@@ -373,6 +382,7 @@ private final class EditorPanel: NSPanel {
 
     #if TESTING || FOCUS_TEST
     var testWindow: NSPanel { panel }
+    var testContent: NSView { (panel.contentView as! NSGlassEffectView).contentView! }
     var testField: NSTextView { field }
     var testCanConfirm: Bool { confirm.isEnabled }
     var testCanWrite: Bool { writeButton.isEnabled }

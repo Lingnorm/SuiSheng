@@ -69,7 +69,7 @@ struct SettingsView: View {
 
     private var instructions: some View {
         VStack(spacing: 0) {
-            Text("随声")
+            Label("随声", systemImage: "waveform")
                 .font(.system(size: 15, weight: .semibold))
                 .frame(height: 40)
             HStack(spacing: 8) {
@@ -78,14 +78,16 @@ struct SettingsView: View {
                     Spacer()
                     Button("恢复听写", action: model.resume)
                 } else {
-                    Text("长按中键听写，松开复制。拖到按钮上松开可取消、编辑或写入。")
+                    Text("长按中键听写，松开复制。拖到按钮上松开可取消、编辑或写入。\n右侧标点栏可拖动，双击顶部横条可归位。")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
             }
             .padding(.horizontal, 5)
-            .frame(height: 34)
+            .frame(minHeight: 44)
         }
     }
 
@@ -125,7 +127,7 @@ struct SettingsView: View {
                 } else {
                     Button(model.microphone == .notDetermined ? "允许访问" : "打开系统设置",
                            action: model.askForMicrophone)
-                        .buttonStyle(.borderedProminent).tint(.jade)
+                        .buttonStyle(.glassProminent).tint(.jade)
                 }
             }
             separator
@@ -178,12 +180,8 @@ struct SettingsView: View {
                 }
             }
         }
-        .background(Color(nsColor: .controlBackgroundColor).opacity(scheme == .dark ? 0.55 : 0.84),
-                    in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 17, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.7)
-        }
+        .background(Color(nsColor: .controlBackgroundColor).opacity(scheme == .dark ? 0.32 : 0.50),
+                    in: RoundedRectangle(cornerRadius: 19, style: .continuous))
     }
 
     var body: some View {
@@ -195,11 +193,11 @@ struct SettingsView: View {
                     Label("预览浮窗", systemImage: "cursorarrow.rays")
                         .font(.system(size: 13, weight: .medium))
                 }
-                .buttonStyle(.plain).foregroundStyle(accent).disabled(model.busy)
+                .buttonStyle(.glass).controlSize(.large).disabled(model.busy)
                 Spacer()
                 Button("完成", action: model.done)
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .tint(model.microphone == .authorized ? .jade : .gray)
                     .controlSize(.large)
                     .help("关闭设置，在菜单栏继续运行")
@@ -207,9 +205,9 @@ struct SettingsView: View {
             .frame(height: 56)
         }
         .padding(.horizontal, 18)
-        .padding(.bottom, 3)
-        .frame(width: 442)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .padding(.bottom, 9)
+        .frame(width: 456)
+        .floatingGlass(radius: 26)
         .alert("无法更改启动设置",
                isPresented: Binding(get: { model.loginFailure != nil }, set: { if !$0 { model.loginFailure = nil } })) {
             Button("好", role: .cancel) {}
@@ -234,6 +232,8 @@ struct SettingsView: View {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.contentView = host
         window.center()
     }

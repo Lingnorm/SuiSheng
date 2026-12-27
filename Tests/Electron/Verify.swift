@@ -89,6 +89,17 @@ import ApplicationServices
             print("PASS inserted", name)
         }
 
+        for name in ["deferred", "rerender", "discarded"] {
+            let field = try await target(name)
+            let text = "这是一条评论！"
+            let outcome = await field.insert(text)
+            let expectedOutcome: WriteOutcome = name == "deferred" ? .confirmed : .sentUnverified
+            let expectedText = name == "discarded" ? "前🙂后" : expected(name, text)
+            guard outcome == expectedOutcome, try value() == expectedText, try send("attempts") == "1"
+            else { throw Failure("unexpected web input or duplicate in \(name): \(outcome)") }
+            print("PASS one dispatch despite web changes", name, outcome)
+        }
+
         for name in ["cm", "cmCaret", "cmLines", "richBox", "field"] {
             let field = try await target(name)
             var completed = false

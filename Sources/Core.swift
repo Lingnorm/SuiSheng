@@ -95,6 +95,19 @@ struct Transcript {
     }
 }
 
+enum PunctuationMark: String, CaseIterable, Sendable {
+    case comma = "，", period = "。", question = "？", exclamation = "！"
+
+    var name: String {
+        switch self {
+        case .comma: "逗号"
+        case .period: "句号"
+        case .question: "问号"
+        case .exclamation: "感叹号"
+        }
+    }
+}
+
 enum BubblePlacement {
     static func frame(for size: CGSize, pointer: CGPoint, visible: CGRect, abovePointer: Bool? = nil) -> CGRect {
         let area = visible.insetBy(dx: 10, dy: 10)
@@ -110,7 +123,10 @@ enum BubblePlacement {
     }
 }
 
-enum ReleaseAction: Equatable, Sendable { case copy, cancel, edit, write }
+enum ReleaseAction: Equatable, Sendable {
+    case copy, cancel, edit, write
+    case punctuate(PunctuationMark)
+}
 
 enum WriteAccess: Equatable, Sendable {
     case available, preparing, noTarget, needsPermission
@@ -125,6 +141,46 @@ enum WriteAccess: Equatable, Sendable {
     }
 }
 
+/// Independent screen-space geometry. Reserve the entire possible height of
+/// the transcript so a custom palette cannot be covered as the text grows.
+enum PalettePlacement {
+    static let gap: CGFloat = 10
+    static let width: CGFloat = 46
+    static let handle: CGFloat = 21
+    static let bottom: CGFloat = 9
+    static let markWidth: CGFloat = 34
+    static let markHeight: CGFloat = 28
+    static let markGap: CGFloat = 2
+    static let height = handle + 4 * markHeight + 3 * markGap + bottom
+    static let size = CGSize(width: width, height: height)
+
+    static func clamped(_ origin: CGPoint, visible: CGRect) -> CGRect {
+        let area = visible.insetBy(dx: 10, dy: 10)
+        let x = min(max(origin.x, area.minX), area.maxX - width)
+        let y = min(max(origin.y, area.minY), area.maxY - height)
+        return CGRect(origin: CGPoint(x: x.rounded(), y: y.rounded()), size: size)
+    }
+
+    static func frames(body: CGRect, maxHeight: CGFloat, pointer: CGPoint, visible: CGRect,
+                       custom: CGPoint?) -> (body: CGRect, palette: CGRect) {
+        let area = visible.insetBy(dx: 10, dy: 10)
+        var adjusted = body
+        let available = area.width - gap - width
+        adjusted.size.width = min(body.width, max(1, available))
+        adjusted.origin.x = min(body.minX, area.maxX - width - gap - adjusted.width)
+        let reserved = CGRect(origin: adjusted.origin, size: CGSize(width: adjusted.width, height: maxHeight))
+        if let custom, visible.contains(custom) {
+            let moved = clamped(custom, visible: visible)
+            if !moved.intersects(reserved.insetBy(dx: -6, dy: -6)),
+               !moved.insetBy(dx: -12, dy: -12).contains(pointer) {
+                return (adjusted, moved)
+            }
+        }
+        let palette = clamped(CGPoint(x: adjusted.maxX + gap, y: adjusted.minY), visible: visible)
+        return (adjusted, palette)
+    }
+}
+
 /// Point geometry shared by the SwiftUI controls and the global mouse release
 /// handler. AppKit uses a bottom-left screen origin, even on secondary displays.
 struct ActionTargets {
@@ -136,8 +192,10 @@ struct ActionTargets {
     let cancel: CGRect
     let edit: CGRect
     let write: CGRect
+    let palette: CGRect
 
-    init(frame: CGRect) {
+    init(frame: CGRect, palette: CGRect) {
+        self.palette = palette
         let width = (frame.width - 2 * Self.insetX - 2 * Self.gap) / 3
         let y = frame.minY + Self.insetY
         cancel = CGRect(x: frame.minX + Self.insetX, y: y, width: width, height: Self.height)
@@ -145,10 +203,22 @@ struct ActionTargets {
         write = CGRect(x: frame.maxX - Self.insetX - width, y: y, width: width, height: Self.height)
     }
 
+    func button(for mark: PunctuationMark) -> CGRect {
+        let index = PunctuationMark.allCases.firstIndex(of: mark) ?? 0
+        let offset = CGFloat(PunctuationMark.allCases.count - 1 - index) *
+            (PalettePlacement.markHeight + PalettePlacement.markGap)
+        return CGRect(x: palette.midX - PalettePlacement.markWidth / 2,
+                      y: palette.minY + PalettePlacement.bottom + offset,
+                      width: PalettePlacement.markWidth, height: PalettePlacement.markHeight)
+    }
+
     func resolve(_ point: CGPoint) -> ReleaseAction {
         if cancel.contains(point) { return .cancel }
         if edit.contains(point) { return .edit }
         if write.contains(point) { return .write }
+        for mark in PunctuationMark.allCases where button(for: mark).contains(point) {
+            return .punctuate(mark)
+        }
         return .copy
     }
 }
@@ -171,8 +241,9 @@ enum DictationFailure: LocalizedError, Equatable, Sendable {
 
 enum CaptureTrigger: Equatable, Sendable { case middle, menu }
 enum OverlayPhase: Equatable, Sendable {
-    case preparing, recording, finishing, copied, written, weChatReview, info, warning, example
+    case preparing, recording, finishing, copied, written, weChatReview, writeReview, info, warning, example
     var offersActions: Bool { self == .preparing || self == .recording || self == .example }
+    var offersRecovery: Bool { self == .weChatReview || self == .writeReview }
 }
 
 struct BubbleState: Equatable, Sendable {
@@ -182,5 +253,6 @@ struct BubbleState: Equatable, Sendable {
     var hint = ""
     var trigger: CaptureTrigger?
     var writeAccess: WriteAccess = .noTarget
-    var clickable: Bool { (phase.offersActions && trigger != nil) || phase == .weChatReview }
+    var inDraft = false
+    var clickable: Bool { (phase.offersActions && trigger != nil) || phase.offersRecovery }
 }
