@@ -47,6 +47,11 @@ import SwiftUI
         panel.hover(at: panel.targets!.cancel.center)
         try await Task.sleep(for: .milliseconds(80))
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("cancel.png"))
+        panel.show(.init(phase: .recording, title: "正在听写", text: "等写入亮起后松开",
+                         hint: "正在获取输入框…", trigger: .middle, writeAccess: .preparing))
+        panel.hover(at: panel.targets!.write.center)
+        try await Task.sleep(for: .milliseconds(80))
+        try save(panel.testPanel.contentView!, directory.appendingPathComponent("waiting.png"))
         panel.show(states[0])
         panel.hover(at: panel.targets!.write.center)
         try await Task.sleep(for: .milliseconds(80))

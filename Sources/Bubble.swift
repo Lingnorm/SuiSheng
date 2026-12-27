@@ -166,6 +166,7 @@ struct BubbleFace: View {
     private var hint: String {
         if feedback.overDisabledWrite && state.writeAccess != .available {
             if state.writeAccess == .needsPermission { return "写入需辅助功能权限" }
+            if state.writeAccess == .preparing { return "等待输入框 · 松开复制" }
             return "当前没有可写输入框"
         }
         guard state.trigger == .middle else { return state.hint }
@@ -318,8 +319,12 @@ private final class BubbleHost: NSHostingView<BubbleFace> {
         if last != state {
             let face = BubbleFace(state: state, levels: levels, feedback: feedback, abovePointer: abovePointer)
             panel.ignoresMouseEvents = !state.clickable
-            if !state.phase.offersActions || (feedback.highlighted == .write && state.writeAccess != .available) {
+            if !state.phase.offersActions {
                 feedback.highlight(.copy)
+            } else if feedback.highlighted == .write || feedback.overDisabledWrite {
+                // The pointer can be stationary while a web editor finishes loading.
+                let ready = state.writeAccess == .available
+                feedback.highlight(ready ? .write : .copy, blocked: !ready)
             }
             host.rootView = face
             let size = CGSize(width: BubbleFace.width, height: face.height)

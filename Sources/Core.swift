@@ -113,11 +113,12 @@ enum BubblePlacement {
 enum ReleaseAction: Equatable, Sendable { case copy, cancel, edit, write }
 
 enum WriteAccess: Equatable, Sendable {
-    case available, noTarget, needsPermission
+    case available, preparing, noTarget, needsPermission
 
     var help: String {
         switch self {
         case .available: "直接插入到光标处，替换选中的文字"
+        case .preparing: "正在获取输入框，请等「写入」亮起后再松开"
         case .noTarget: "请先将光标放在可编辑的输入框内"
         case .needsPermission: "在随声设置中允许辅助功能后，可写入其他应用"
         }

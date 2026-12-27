@@ -16,6 +16,7 @@ private actor FixtureInput {
         probes += 1
         switch access {
         case .needsPermission: return .needsPermission
+        case .preparing: return .preparing
         case .noTarget: return .noTarget
         case .available:
             let expected = identity
@@ -168,8 +169,15 @@ extension Suite {
         check(bubble.testHover == .copy && bubble.testOverDisabledWrite, "disabled target explains why without highlighting")
         bubble.onAction(.write)
         check(dictation.status == .listening(.middle) && source.ends == 0, "click on disabled write does nothing")
+        await input.change(.preparing)
+        try await wait("web editor is warming up") { bubble.testState?.writeAccess == .preparing }
+        check(bubble.testState?.hint.contains("正在获取输入框") == true && bubble.action(at: target) == .copy,
+              "pending focus is visible but cannot write")
+        bubble.onAction(.write)
+        check(dictation.status == .listening(.middle) && source.ends == 0, "wait for a real web caret")
         await input.change(.available)
         try await wait("focused field enables write") { bubble.testState?.writeAccess == .available }
+        check(bubble.testHover == .write && !bubble.testOverDisabledWrite, "stationary pointer follows focus readiness")
         dictation.drag(to: target)
         check(bubble.testHover == .write && !bubble.testOverDisabledWrite, "enabled target highlights")
         await input.change(.noTarget)

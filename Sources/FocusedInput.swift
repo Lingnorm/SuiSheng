@@ -12,10 +12,13 @@ struct WriteDestination: Sendable {
     let isWeChat: Bool
     let isCurrent: @Sendable () async -> Bool
     let insert: @Sendable (String) async -> WriteOutcome
+    // Only for the button state while our editor temporarily owns keyboard
+    // focus. Never used to authorize an insertion.
+    var checkWhileEditing: (@Sendable () async -> Bool)?
 }
 
 enum InputFocus: Sendable {
-    case needsPermission, noTarget
+    case needsPermission, preparing, noTarget
     case editable(WriteDestination)
 
     var destination: WriteDestination? {
@@ -26,6 +29,7 @@ enum InputFocus: Sendable {
     var access: WriteAccess {
         switch self {
         case .needsPermission: .needsPermission
+        case .preparing: .preparing
         case .noTarget: .noTarget
         case .editable: .available
         }
@@ -35,11 +39,12 @@ enum InputFocus: Sendable {
 typealias FocusProbe = @Sendable () async -> InputFocus
 
 /// Accessibility calls can block on another app's main thread. Keep them off
-/// our UI actor, and keep only the element identity and caret, never its text.
+/// our UI actor. Keep only identity and selection metadata, never input text.
 actor FocusedInput {
     private let frontmost: @Sendable () -> pid_t?
     private let trusted: @Sendable () -> Bool
     private let isWeChat: @Sendable (pid_t) -> Bool
+    private var lastRequest: (pid: pid_t, time: ContinuousClock.Instant, accepted: Bool)?
 
     init(frontmost: @escaping @Sendable () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
          trusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() },
@@ -58,6 +63,7 @@ actor FocusedInput {
         let element: AXUIElement
         let range: NSRange?
         let useUnicode: Bool
+        let chromiumLength: Int?
         var isWeChat: Bool { range == nil }
 
         func matches(_ other: Target) -> Bool {
@@ -67,19 +73,53 @@ actor FocusedInput {
 
     func probe() async -> InputFocus {
         guard trusted() else { return .needsPermission }
-        guard !Task.isCancelled, let target = focused() else { return .noTarget }
+        guard !Task.isCancelled else { return .noTarget }
+        var preparing = false
+        let target = focused { pid, app in
+            preparing = requestAccessibility(in: app, pid: pid)
+        }
+        guard let target else { return preparing ? .preparing : .noTarget }
+        if lastRequest?.pid == target.pid { lastRequest?.accepted = false }
         return .editable(WriteDestination(isWeChat: target.isWeChat,
             isCurrent: { [self] in await isCurrent(target) },
-            insert: { [self] text in await insert(text, into: target) }))
+            insert: { [self] text in await insert(text, into: target) },
+            checkWhileEditing: { [self] in await isCurrent(target, editorHasFocus: true) }))
     }
 
-    private func isCurrent(_ target: Target) -> Bool {
+    private func isCurrent(_ target: Target, editorHasFocus: Bool = false) -> Bool {
         guard !Task.isCancelled, trusted(), frontmost() == target.pid,
-              let current = focused(), target.matches(current), target.range == current.range else { return false }
+              let current = focused(retaining: editorHasFocus ? target : nil),
+              target.matches(current), target.range == current.range,
+              target.chromiumLength == current.chromiumLength else { return false }
         return !Task.isCancelled
     }
 
-    private func focused() -> Target? {
+    // Electron may initially expose only a window. Opt in through the
+    // application's advertised capability, never a list of product names.
+    // Electron 43 debounces the request for ~2 s. Reissuing it on each
+    // sample can keep the accessibility tree from ever becoming available.
+    private func requestAccessibility(in app: AXUIElement, pid: pid_t) -> Bool {
+        let now = ContinuousClock.now
+        if let lastRequest, lastRequest.pid == pid,
+           lastRequest.time.duration(to: now) < .seconds(15) {
+            return lastRequest.accepted && lastRequest.time.duration(to: now) < .seconds(3)
+        }
+        let key = "AXManualAccessibility" as CFString
+        var current: CFTypeRef?
+        var writable = DarwinBoolean(false)
+        let accepted = AXUIElementCopyAttributeValue(app, key, &current) == .success &&
+            current as? Bool == false &&
+            AXUIElementIsAttributeSettable(app, key, &writable) == .success && writable.boolValue &&
+            !Task.isCancelled && trusted() && !IsSecureEventInputEnabled() && frontmost() == pid &&
+            AXUIElementSetAttributeValue(app, key, kCFBooleanTrue) == .success
+        lastRequest = (pid, now, accepted)
+        return accepted
+    }
+
+    // Activation is only allowed when looking for a new destination during
+    // a recording. A recheck must never activate or bind another field.
+    private func focused(retaining original: Target? = nil,
+                         ifHidden: (pid_t, AXUIElement) -> Void = { _, _ in }) -> Target? {
         guard !IsSecureEventInputEnabled(), let pid = frontmost(), pid > 0, pid != getpid() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.20)
@@ -87,21 +127,41 @@ actor FocusedInput {
         let result = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &object)
         if isWeChat(pid), let window = WeChatInput.window(app: app, focus: object, result: result) {
             guard pid == frontmost() else { return nil }
-            return Target(pid: pid, element: window, range: nil, useUnicode: true)
+            return Target(pid: pid, element: window, range: nil, useUnicode: true, chromiumLength: nil)
         }
-        guard result == .success, let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
-        let element = object as! AXUIElement
+        let element: AXUIElement
+        if result == .success, let object, CFGetTypeID(object) == AXUIElementGetTypeID() {
+            element = object as! AXUIElement
+        } else if result == .noValue || result == .attributeUnsupported || (result == .success && object == nil) {
+            // While a nonactivating panel is key, Electron can return no
+            // AXFocusedUIElement even though the original node still reports
+            // AXFocused and its live selection. Only check that saved node,
+            // within the same window, and apply every normal field check.
+            guard let original, original.pid == pid, original.chromiumLength != nil,
+                  Self.inFocusedWindow(original.element, app: app) else {
+                ifHidden(pid, app)
+                return nil
+            }
+            element = original.element
+        } else {
+            return nil
+        }
         AXUIElementSetMessagingTimeout(element, 0.20)
 
         let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXFocusedAttribute,
                     kAXSelectedTextRangeAttribute, kAXSelectedTextRangesAttribute, kAXIsEditableAttribute,
-                    "AXEditable", "AXReadOnly", "AXProtectedContent", "AXTextInputMarkedRange"]
+                    "AXEditable", "AXReadOnly", "AXProtectedContent", "AXTextInputMarkedRange",
+                    kAXNumberOfCharactersAttribute]
         var raw: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw) == .success,
               let values = raw as? [AnyObject], values.count == keys.count else { return nil }
         let info = Dictionary(uniqueKeysWithValues: zip(keys, values))
-        guard let role = info[kAXRoleAttribute] as? String,
-              [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role),
+        guard let role = info[kAXRoleAttribute] as? String else { return nil }
+        if [kAXWindowRole, kAXApplicationRole, kAXGroupRole, kAXUnknownRole, kAXScrollAreaRole, "AXWebArea"].contains(role) {
+            ifHidden(pid, app)
+            return nil
+        }
+        guard [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role),
               info[kAXSubroleAttribute] as? String != kAXSecureTextFieldSubrole,
               info[kAXEnabledAttribute] as? Bool != false,
               info[kAXFocusedAttribute] as? Bool == true,
@@ -121,11 +181,28 @@ actor FocusedInput {
         var names: CFArray?
         guard AXUIElementCopyAttributeNames(element, &names) == .success,
               let attributes = names as? [String] else { return nil }
-        let web = attributes.contains("AXDOMIdentifier") || attributes.contains("AXDOMClassList")
+        let chromium = attributes.contains("ChromeAXNodeId")
+        if chromium {
+            // An ARIA role alone can mimic an editable input with a fake
+            // zero range. Chromium also publishes the live selection array
+            // for a real caret, including in an empty contenteditable.
+            guard let ranges = info[kAXSelectedTextRangesAttribute] as? [AnyObject],
+                  ranges.count == 1, Self.range(ranges.first) == range else { return nil }
+        }
+        let web = chromium || attributes.contains("AXDOMIdentifier") || attributes.contains("AXDOMClassList")
         let canReplace = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString,
                                                        &writable) == .success && writable.boolValue
         guard pid == frontmost() else { return nil }
-        return Target(pid: pid, element: element, range: range, useUnicode: web || !canReplace)
+        return Target(pid: pid, element: element, range: range, useUnicode: web || !canReplace,
+                      chromiumLength: chromium ? info[kAXNumberOfCharactersAttribute] as? Int : nil)
+    }
+
+    private static func inFocusedWindow(_ element: AXUIElement, app: AXUIElement) -> Bool {
+        var owner: CFTypeRef?, active: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &owner) == .success,
+              AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &active) == .success,
+              let owner, let active, CFGetTypeID(owner) == AXUIElementGetTypeID() else { return false }
+        return CFEqual(owner, active)
     }
 
     private static func range(_ object: AnyObject?) -> NSRange? {
@@ -162,13 +239,23 @@ actor FocusedInput {
         // Verify the result without reading the document. Never replay an
         // ambiguous write, which could insert the same sentence twice.
         guard let range = current.range else { return .unconfirmed }
-        let end = range.location.addingReportingOverflow(text.utf16.count)
+        let count = text.utf16.count
+        let end = range.location.addingReportingOverflow(count)
         guard !end.overflow else { return .unconfirmed }
+        let breaks = current.chromiumLength == nil ? 0 : text.utf16.count(where: { $0 == 10 })
         for delay in [0, 30, 65, 120] {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
             guard !Task.isCancelled, trusted(), frontmost() == current.pid, let after = focused(),
                   current.matches(after) else { return .unconfirmed }
             if after.range == NSRange(location: end.partialValue, length: 0) { return .confirmed }
+            // Chromium contenteditable can count block breaks in the total
+            // length but omit them from the caret offset. Require both
+            // measurements to agree before accepting that alternate offset.
+            if breaks > 0, breaks < count,
+               after.range == NSRange(location: end.partialValue - breaks, length: 0),
+               let oldLength = current.chromiumLength, let newLength = after.chromiumLength,
+               oldLength >= range.length, newLength >= count,
+               newLength - count == oldLength - range.length { return .confirmed }
         }
         return .unconfirmed
     }

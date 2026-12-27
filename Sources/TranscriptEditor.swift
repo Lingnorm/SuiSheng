@@ -247,7 +247,9 @@ private final class EditorPanel: NSPanel {
         guard isEditing, !dictating, !writing, let destination = originalFocus.destination else { return }
         validation = Task { [weak self] in
             while !Task.isCancelled {
-                let valid = await destination.isCurrent()
+                let check = self?.panel.isKeyWindow == true
+                    ? (destination.checkWhileEditing ?? destination.isCurrent) : destination.isCurrent
+                let valid = await check()
                 guard let self, !Task.isCancelled else { return }
                 if valid != self.canWriteBack {
                     self.canWriteBack = valid
@@ -287,6 +289,8 @@ private final class EditorPanel: NSPanel {
         writeButton.bezelColor = writeButton.isEnabled ? NSColor(red: 0.028, green: 0.49, blue: 0.405, alpha: 1) : nil
         if originalFocus.access == .needsPermission {
             writeButton.toolTip = WriteAccess.needsPermission.help
+        } else if originalFocus.access == .preparing {
+            writeButton.toolTip = "打开编辑前还没有获取到光标。请复制，或下次等「写入」亮起后再编辑"
         } else if !canWriteBack {
             writeButton.toolTip = "打开编辑前的输入框或光标位置不可用"
         } else if originalFocus.destination?.isWeChat == true {
@@ -303,6 +307,8 @@ private final class EditorPanel: NSPanel {
             note.stringValue = "点选插入位置，再点「插入」"
         } else if unconfirmedWrite {
             note.stringValue = "未确认写入，请核对后复制"
+        } else if originalFocus.access == .preparing {
+            note.stringValue = "未获取到原光标，可复制后粘贴"
         } else if empty {
             note.stringValue = originalEmpty ? "未听清，可长按中键重试" : "输入文字或长按中键续写"
         } else if partial {

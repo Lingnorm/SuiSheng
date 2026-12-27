@@ -132,7 +132,8 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         switch status {
         case .idle, .editing: break
         case .listening(let trigger):
-            let hint = focus.destination?.isWeChat == true ? "微信兼容写入 · 请核对" :
+            let hint = writeAccess == .preparing ? "正在获取输入框…" :
+                focus.destination?.isWeChat == true ? "微信兼容写入 · 请核对" :
                 continuingDraft ? "松开插入 · 拖动选择" :
                 (trigger == .middle ? "松开复制 · 拖动选择" : "菜单栏结束并复制")
             if receivedAudio || !latest.isEmpty {
