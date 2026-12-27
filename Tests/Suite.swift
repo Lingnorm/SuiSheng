@@ -86,6 +86,8 @@ import Darwin
         check(SettingsModel(defaults: prefs).hold == .quick, "threshold persists")
         let bubble = BubbleController()
         check(!bubble.testPanel.canBecomeKey && !bubble.testPanel.canBecomeMain, "does not steal focus")
+        checkGlass(bubble.testPanel, radius: 24)
+        checkGlass(bubble.testPalette, radius: PalettePlacement.width / 2)
         check(bubble.testPanel.ignoresMouseEvents, "does not eat mouse events")
         check(bubble.testPanel.collectionBehavior.contains(.fullScreenAuxiliary), "full screen spaces")
         bubble.begin(at: .init(x: 20, y: 20))
@@ -93,7 +95,16 @@ import Darwin
         check(bubble.testPanel.frame.height == 194, "panel grows to fit its last four lines")
         bubble.show(.init(phase: .copied, title: "测试", text: "小"))
         check(bubble.testPanel.frame.height == 78, "panel can shrink")
+        checkGlass(bubble.testPanel, radius: 24)
         bubble.hide()
+    }
+
+    static func checkGlass(_ window: NSWindow, radius: CGFloat) {
+        check(!window.isOpaque && window.backgroundColor == .clear, "transparent window outside glass")
+        check(!window.hasShadow, "no WindowServer outline outside the corners")
+        let layer = window.contentView?.layer
+        check(layer?.masksToBounds == true && layer?.cornerCurve == .continuous &&
+              layer?.cornerRadius == radius, "outermost layer clips the whole material")
     }
 
     static func glassWindows(_ model: SettingsModel) {
@@ -103,8 +114,7 @@ import Darwin
         for window in [settings, about, editor.testWindow] {
             check(!window.styleMask.contains(.titled) && !window.styleMask.contains(.fullSizeContentView),
                   "glass has no underlying titled frame")
-            check(!window.isOpaque && window.backgroundColor == .clear && window.hasShadow,
-                  "only glass defines the window edge")
+            checkGlass(window, radius: 26)
             check(window.canBecomeKey && window.styleMask.contains(.closable), "window accepts keyboard and close")
             check((window.accessibilityCloseButton() as? NSButton)?.isEnabled == true, "accessible close button")
             check((window.accessibilityMinimizeButton() as? NSButton)?.isEnabled == (window === about),
@@ -121,6 +131,7 @@ import Darwin
         (editor.testWindow.accessibilityCloseButton() as? NSButton)?.performClick(nil)
         check(closed == 1, "close routes through the same draft cancellation as Escape")
         editor.dismiss()
+        windowDragging()
     }
 
     static func mouseEvent(_ type: CGEventType) -> NSEvent {

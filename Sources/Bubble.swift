@@ -33,8 +33,8 @@ struct FloatingGlass: ViewModifier {
             }
         }
         .overlay {
-            if contrast == .increased || opaque {
-                shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.48 : 0.2))
+            if contrast == .increased {
+                shape.strokeBorder(.primary.opacity(0.48))
                     .allowsHitTesting(false)
             }
         }
@@ -154,10 +154,11 @@ private struct PaletteGrip: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard let offset, let window else { return }
+            guard let offset, window != nil else { return }
             dragged = true
-            // The pointer may already have moved by the time this event is delivered.
-            let p = window.convertPoint(toScreen: event.locationInWindow)
+            // The palette is clamped manually. Never reconstruct a screen
+            // position from a queued event and a window that has since moved.
+            let p = NSEvent.mouseLocation
             move(CGPoint(x: p.x - offset.x, y: p.y - offset.y), false)
         }
 
@@ -375,7 +376,7 @@ struct BubbleFace: View {
         .padding(.horizontal, ActionTargets.insetX)
         .padding(.vertical, ActionTargets.insetY)
         .frame(width: Self.width, height: height)
-        .floatingGlass(radius: 24)
+        .floatingGlass(radius: GlassSurface.bubbleRadius)
     }
 }
 
@@ -431,9 +432,6 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
         let panel = PassivePanel(contentRect: .init(origin: .zero, size: size),
                                  styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.title = title
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.level = .statusBar
@@ -455,6 +453,8 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
         paletteHost.sizingOptions = []
         panel.contentView = host
         palette.contentView = paletteHost
+        GlassSurface.configure(panel, radius: GlassSurface.bubbleRadius)
+        GlassSurface.configure(palette, radius: PalettePlacement.width / 2)
     }
 
     private var visibleFrame: CGRect {
@@ -482,13 +482,15 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
 
     private func movePalette(to origin: CGPoint?, finished: Bool) {
         guard let last, last.phase.offersActions else { return }
+        let starting = !movingPalette && !finished
         movingPalette = !finished
-        if last.phase == .example { show(last, dismissAfter: finished ? 6 : 30) }
+        if last.phase == .example && (starting || finished) { show(last, dismissAfter: finished ? 6 : 30) }
         if finished {
             customOrigin = origin
             position(size: panel.frame.size, withPalette: true)
         } else if let origin {
-            palette.setFrameOrigin(PalettePlacement.clamped(origin, visible: visibleFrame).origin)
+            let position = PalettePlacement.clamped(origin, visible: visibleFrame).origin
+            if palette.frame.origin != position { palette.setFrameOrigin(position) }
         }
     }
 

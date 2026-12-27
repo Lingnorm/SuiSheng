@@ -1,5 +1,24 @@
 import AppKit
 
+/// WindowServer can draw a dark outline with the window shadow on macOS.
+/// It is absent from content-only captures. Glass also draws beyond its
+/// curve, so clip the entire content layer as well as removing that shadow.
+@MainActor enum GlassSurface {
+    static let windowRadius: CGFloat = 26
+    static let bubbleRadius: CGFloat = 24
+
+    static func configure(_ window: NSWindow, radius: CGFloat) {
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        guard let view = window.contentView else { return }
+        view.wantsLayer = true
+        view.layer?.cornerCurve = .continuous
+        view.layer?.cornerRadius = radius
+        view.layer?.masksToBounds = true
+    }
+}
+
 /// The glass content supplies the entire silhouette. A transparent titled
 /// window would add a second, differently rounded edge when it becomes key.
 @MainActor final class GlassWindow: NSWindow {
@@ -38,9 +57,7 @@ import AppKit
     static func install(on window: NSWindow, in root: NSView, showsTitle: Bool = true) {
         window.isReleasedWhenClosed = false
         window.isRestorable = false
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = true
+        GlassSurface.configure(window, radius: GlassSurface.windowRadius)
         let height: CGFloat = 38
         let bar = GlassTitleBar(frame: NSRect(x: 0, y: root.bounds.height - height,
                                                width: root.bounds.width, height: height))
@@ -82,20 +99,9 @@ import AppKit
         return hit is NSTextField ? self : hit
     }
 
-    private var dragOffset: NSPoint?
-
-    override func mouseDown(with event: NSEvent) {
-        dragOffset = event.locationInWindow
-        window?.performDrag(with: event)
-    }
-
-    // Native window drags normally go to WindowServer. Some pointing
-    // devices deliver the drag sequence back to the original view instead.
-    override func mouseDragged(with event: NSEvent) {
-        guard let window, let dragOffset else { return }
-        let current = window.convertPoint(toScreen: event.locationInWindow)
-        window.setFrameOrigin(.init(x: current.x - dragOffset.x, y: current.y - dragOffset.y))
-    }
-
-    override func mouseUp(with event: NSEvent) { dragOffset = nil }
+    // Hand the press to WindowServer exactly once. performDrag returns
+    // immediately, so a second move in mouseDragged can fight the native
+    // drag using coordinates from an earlier window position.
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }

@@ -105,7 +105,7 @@ private final class EditorPanel: NSPanel {
         let root = NSView(frame: NSRect(origin: .zero, size: size))
         let glass = NSGlassEffectView(frame: root.frame)
         glass.style = .regular
-        glass.cornerRadius = 26
+        glass.cornerRadius = GlassSurface.windowRadius
         glass.contentView = root
         panel.contentView = glass
         GlassTitleBar.install(on: panel, in: root)

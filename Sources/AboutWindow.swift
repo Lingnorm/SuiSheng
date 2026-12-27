@@ -45,7 +45,7 @@ struct AboutView: View {
         .padding(.horizontal, 18)
         .padding(.top, 47)
         .padding(.bottom, 18)
-        .floatingGlass(radius: 26)
+        .floatingGlass(radius: GlassSurface.windowRadius)
     }
 }
 

@@ -207,7 +207,7 @@ struct SettingsView: View {
         .padding(.horizontal, 18)
         .padding(.bottom, 9)
         .frame(width: 456)
-        .floatingGlass(radius: 26)
+        .floatingGlass(radius: GlassSurface.windowRadius)
         .alert("无法更改启动设置",
                isPresented: Binding(get: { model.loginFailure != nil }, set: { if !$0 { model.loginFailure = nil } })) {
             Button("好", role: .cancel) {}
