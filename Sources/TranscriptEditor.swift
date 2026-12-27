@@ -38,6 +38,7 @@ private final class EditorPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) { onCancel() }
+    override func performClose(_ sender: Any?) { onCancel() }
 }
 
 @MainActor final class TranscriptEditor: NSObject, NSWindowDelegate, NSTextViewDelegate {
@@ -86,19 +87,13 @@ private final class EditorPanel: NSPanel {
     override init() {
         let size = NSSize(width: 462, height: 248)
         panel = EditorPanel(contentRect: .init(origin: .zero, size: size),
-                            styleMask: [.titled, .closable, .nonactivatingPanel, .fullSizeContentView],
+                            styleMask: [.closable, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         super.init()
         panel.title = "编辑听写"
-        panel.titlebarAppearsTransparent = true
-        panel.titlebarSeparatorStyle = .none
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = false
         panel.isExcludedFromWindowsMenu = true
-        panel.isRestorable = false
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.animationBehavior = .none
@@ -113,6 +108,7 @@ private final class EditorPanel: NSPanel {
         glass.cornerRadius = 26
         glass.contentView = root
         panel.contentView = glass
+        GlassTitleBar.install(on: panel, in: root)
         let scroll = NSScrollView(frame: NSRect(x: 14, y: 54, width: size.width - 28, height: size.height - 96))
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true

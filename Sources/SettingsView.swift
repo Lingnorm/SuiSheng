@@ -221,21 +221,7 @@ struct SettingsView: View {
     init(model: SettingsModel) {
         let host = NSHostingView(rootView: SettingsView(model: model))
         host.safeAreaRegions = []
-        let size = host.fittingSize
-        window = NSWindow(contentRect: .init(origin: .zero, size: size),
-                          styleMask: [.titled, .closable, .fullSizeContentView],
-                          backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.isMovableByWindowBackground = true
-        window.isRestorable = false
-        window.title = "随声"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.titlebarSeparatorStyle = .none
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.contentView = host
-        window.center()
+        window = GlassWindow(title: "随声", content: host, showsTitle: false)
     }
 
     func show() {

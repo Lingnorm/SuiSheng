@@ -73,12 +73,25 @@ actor FocusedInput {
 
     func probe() async -> InputFocus {
         guard trusted() else { return .needsPermission }
-        guard !Task.isCancelled else { return .noTarget }
+        guard !Task.isCancelled, let pid = frontmost() else { return .noTarget }
+        var hidden = false
         var preparing = false
-        let target = focused { pid, app in
+        var target = focused(in: pid) { app in
+            guard !Task.isCancelled, trusted(), !IsSecureEventInputEnabled(), frontmost() == pid else { return }
+            hidden = true
             preparing = requestAccessibility(in: app, pid: pid)
         }
-        guard let target else { return preparing ? .preparing : .noTarget }
+        // The renderer publishes the caret asynchronously. Only retry a
+        // missing tree, never a rejected field. Don't follow an app switch
+        // during this sample or repeat the activation request.
+        for delay in [30, 65] {
+            guard hidden else { break }
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return .noTarget }
+            guard !Task.isCancelled, trusted() else { return .noTarget }
+            hidden = false
+            target = focused(in: pid) { _ in hidden = true }
+        }
+        guard let target else { return hidden && preparing ? .preparing : .noTarget }
         if lastRequest?.pid == target.pid { lastRequest?.accepted = false }
         return .editable(WriteDestination(isWeChat: target.isWeChat,
             isCurrent: { [self] in await isCurrent(target) },
@@ -87,8 +100,8 @@ actor FocusedInput {
     }
 
     private func isCurrent(_ target: Target, editorHasFocus: Bool = false) -> Bool {
-        guard !Task.isCancelled, trusted(), frontmost() == target.pid,
-              let current = focused(retaining: editorHasFocus ? target : nil),
+        guard !Task.isCancelled, trusted(),
+              let current = focused(in: target.pid, retaining: editorHasFocus ? target : nil),
               target.matches(current), target.range == current.range,
               target.chromiumLength == current.chromiumLength else { return false }
         return !Task.isCancelled
@@ -106,9 +119,18 @@ actor FocusedInput {
         }
         let key = "AXManualAccessibility" as CFString
         var current: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, key, &current) == .success,
+              let enabled = current as? Bool else {
+            // Chromium without Electron may expose no focused node until
+            // an accessibility client queries the application's role.
+            // Keep this read separate: doing it before Electron's opt-in
+            // can prevent older renderers from publishing a full tree.
+            var role: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &role)
+            return false
+        }
         var writable = DarwinBoolean(false)
-        let accepted = AXUIElementCopyAttributeValue(app, key, &current) == .success &&
-            current as? Bool == false &&
+        let accepted = !enabled &&
             AXUIElementIsAttributeSettable(app, key, &writable) == .success && writable.boolValue &&
             !Task.isCancelled && trusted() && !IsSecureEventInputEnabled() && frontmost() == pid &&
             AXUIElementSetAttributeValue(app, key, kCFBooleanTrue) == .success
@@ -118,9 +140,9 @@ actor FocusedInput {
 
     // Activation is only allowed when looking for a new destination during
     // a recording. A recheck must never activate or bind another field.
-    private func focused(retaining original: Target? = nil,
-                         ifHidden: (pid_t, AXUIElement) -> Void = { _, _ in }) -> Target? {
-        guard !IsSecureEventInputEnabled(), let pid = frontmost(), pid > 0, pid != getpid() else { return nil }
+    private func focused(in pid: pid_t, retaining original: Target? = nil,
+                         ifHidden: (AXUIElement) -> Void = { _ in }) -> Target? {
+        guard !IsSecureEventInputEnabled(), pid > 0, pid != getpid(), frontmost() == pid else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.20)
         var object: CFTypeRef?
@@ -139,7 +161,7 @@ actor FocusedInput {
             // within the same window, and apply every normal field check.
             guard let original, original.pid == pid, original.chromiumLength != nil,
                   Self.inFocusedWindow(original.element, app: app) else {
-                ifHidden(pid, app)
+                ifHidden(app)
                 return nil
             }
             element = original.element
@@ -158,7 +180,7 @@ actor FocusedInput {
         let info = Dictionary(uniqueKeysWithValues: zip(keys, values))
         guard let role = info[kAXRoleAttribute] as? String else { return nil }
         if [kAXWindowRole, kAXApplicationRole, kAXGroupRole, kAXUnknownRole, kAXScrollAreaRole, "AXWebArea"].contains(role) {
-            ifHidden(pid, app)
+            ifHidden(app)
             return nil
         }
         guard [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role),
@@ -250,7 +272,7 @@ actor FocusedInput {
             if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
             guard !Task.isCancelled, trusted(), !IsSecureEventInputEnabled(), frontmost() == current.pid
             else { return .sentUnverified }
-            guard let after = focused() else { continue }
+            guard let after = focused(in: current.pid) else { continue }
             guard current.matches(after) else { return .sentUnverified }
             if after.range == NSRange(location: end.partialValue, length: 0) { return .confirmed }
             // Chromium contenteditable can count block breaks in the total

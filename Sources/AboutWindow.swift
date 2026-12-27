@@ -55,19 +55,7 @@ struct AboutView: View {
     init(pictureURL: URL? = Bundle.main.url(forResource: "Appreciation", withExtension: "jpg")) {
         let host = NSHostingView(rootView: AboutView(picture: pictureURL.flatMap(NSImage.init(contentsOf:))))
         host.safeAreaRegions = []
-        window = NSWindow(contentRect: .init(origin: .zero, size: host.fittingSize),
-                          styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
-                          backing: .buffered, defer: false)
-        window.title = "关于我"
-        window.titlebarAppearsTransparent = true
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.isReleasedWhenClosed = false
-        window.isRestorable = false
-        window.titlebarSeparatorStyle = .none
-        window.isMovableByWindowBackground = true
-        window.contentView = host
-        window.center()
+        window = GlassWindow(title: "关于我", content: host, miniaturizable: true)
     }
 
     func show() {

@@ -2,6 +2,27 @@ import Foundation
 import AVFoundation
 import Speech
 
+@MainActor final class FixtureSource: AudioSource {
+    let sink: AudioStream.Continuation
+    let meter: @MainActor @Sendable (Double) -> Void
+    var starts = 0
+    var ends = 0
+
+    init(_ sink: AudioStream.Continuation, meter: @escaping @MainActor @Sendable (Double) -> Void) {
+        self.sink = sink
+        self.meter = meter
+    }
+    func start() { starts += 1 }
+    func send(_ inputs: [AnalyzerInput]) {
+        meter(0.8)
+        for input in inputs { sink.yield(input) }
+    }
+    func end() {
+        ends += 1
+        sink.finish()
+    }
+}
+
 enum Fixture {
     /// Feed the same sample-buffer format as a live microphone, without opening one.
     @MainActor static func load(_ file: URL, rate: Double) async throws -> [AnalyzerInput] {

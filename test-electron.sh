@@ -14,6 +14,6 @@ trap 'rm -rf -- "$stage"' EXIT
 cp Tests/Electron/{fixture.cjs,fixture.html,controls.js} "$stage/"
 NODE_PATH="$modules" "$modules/.bin/esbuild" "$stage/controls.js" --bundle --outfile="$stage/sample.js"
 xcrun swiftc -parse-as-library -swift-version 6 -target arm64-apple-macos26.0 -warnings-as-errors \
-    -DFOCUS_TEST Sources/{Core,FocusedInput,WeChatInput,TranscriptEditor}.swift \
+    -DFOCUS_TEST Sources/{Core,FocusedInput,WeChatInput,GlassWindow,TranscriptEditor}.swift \
     Tests/Electron/Verify.swift -o "$stage/verify"
 "$stage/verify" "$bin" "$stage/fixture.cjs"

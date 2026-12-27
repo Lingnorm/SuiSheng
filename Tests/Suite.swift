@@ -3,27 +3,6 @@ import Speech
 import AVFoundation
 import Darwin
 
-@MainActor final class FixtureSource: AudioSource {
-    let sink: AudioStream.Continuation
-    let meter: @MainActor @Sendable (Double) -> Void
-    var starts = 0
-    var ends = 0
-
-    init(_ sink: AudioStream.Continuation, meter: @escaping @MainActor @Sendable (Double) -> Void) {
-        self.sink = sink
-        self.meter = meter
-    }
-    func start() { starts += 1 }
-    func send(_ inputs: [AnalyzerInput]) {
-        meter(0.8)
-        for input in inputs { sink.yield(input) }
-    }
-    func end() {
-        ends += 1
-        sink.finish()
-    }
-}
-
 @main @MainActor struct Suite {
     static var passed = 0
     static func check(_ assertion: @autoclosure () -> Bool, _ message: String,
@@ -102,6 +81,7 @@ import Darwin
         defer { prefs.removePersistentDomain(forName: suite) }
         let settings = SettingsModel(defaults: prefs)
         check(settings.hold == .normal && settings.language == .mandarin, "default settings")
+        glassWindows(settings)
         settings.hold = .quick
         check(SettingsModel(defaults: prefs).hold == .quick, "threshold persists")
         let bubble = BubbleController()
@@ -114,6 +94,33 @@ import Darwin
         bubble.show(.init(phase: .copied, title: "测试", text: "小"))
         check(bubble.testPanel.frame.height == 78, "panel can shrink")
         bubble.hide()
+    }
+
+    static func glassWindows(_ model: SettingsModel) {
+        let settings = SettingsWindow(model: model).testWindow
+        let about = AboutWindow(pictureURL: nil).testWindow
+        let editor = TranscriptEditor()
+        for window in [settings, about, editor.testWindow] {
+            check(!window.styleMask.contains(.titled) && !window.styleMask.contains(.fullSizeContentView),
+                  "glass has no underlying titled frame")
+            check(!window.isOpaque && window.backgroundColor == .clear && window.hasShadow,
+                  "only glass defines the window edge")
+            check(window.canBecomeKey && window.styleMask.contains(.closable), "window accepts keyboard and close")
+            check((window.accessibilityCloseButton() as? NSButton)?.isEnabled == true, "accessible close button")
+            check((window.accessibilityMinimizeButton() as? NSButton)?.isEnabled == (window === about),
+                  "only the about window allows minimizing")
+        }
+        check(settings.canBecomeMain && about.canBecomeMain, "settings and about can activate")
+        let close = NSMenuItem(title: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        check(settings.validateMenuItem(close) && about.validateMenuItem(close), "⌘W stays enabled without a system frame")
+        check(!editor.testWindow.canBecomeMain && editor.testWindow.styleMask.contains(.nonactivatingPanel),
+              "draft takes keyboard without activating the app")
+        var closed = 0
+        editor.onCancel = { closed += 1 }
+        editor.present("测试草稿", at: .init(x: 420, y: 300))
+        (editor.testWindow.accessibilityCloseButton() as? NSButton)?.performClick(nil)
+        check(closed == 1, "close routes through the same draft cancellation as Escape")
+        editor.dismiss()
     }
 
     static func mouseEvent(_ type: CGEventType) -> NSEvent {

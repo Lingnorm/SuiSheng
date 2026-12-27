@@ -162,6 +162,8 @@ extension Suite {
         }
 
         begin()
+        check(bubble.testState?.writeAccess == .preparing && bubble.testState?.hint == "正在获取输入框…",
+              "the first frame distinguishes pending focus from an absent input")
         try await wait("permission state appears") { bubble.testState?.writeAccess == .needsPermission }
         check(!bubble.testPanel.ignoresMouseEvents && !bubble.testPanel.canBecomeKey, "passive but clickable during hold")
         let target = bubble.targets!.write.center

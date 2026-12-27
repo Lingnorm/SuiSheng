@@ -587,7 +587,7 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
         host.rootView = BubbleFace(state: .init(phase: .info, title: "", text: ""), levels: levels, feedback: feedback)
     }
 
-    #if TESTING
+    #if TESTING || FOCUS_TEST
     var testPanel: NSPanel { panel }
     var testPalette: NSPanel { palette }
     func testSelectMark(_ mark: PunctuationMark) { paletteHost.rootView.select(mark) }
