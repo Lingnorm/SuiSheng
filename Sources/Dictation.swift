@@ -22,6 +22,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
 
     let bubble: BubbleController
     private let pasteboard: NSPasteboard
+    private let focusProbe: FocusProbe
     private let sourceFactory: SourceFactory
     private var source: (any AudioSource)?
     private var worker: Task<Void, Never>?
@@ -29,7 +30,12 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     private var token: UUID?
     private var latest = ""
     private var receivedAudio = false
-    private var offerEdit = false
+    private var action = ReleaseAction.copy
+    private var focusTask: Task<Void, Never>?
+    private var focus = InputFocus.noTarget
+    private var writeAccess = WriteAccess.noTarget
+    private var draftPoint: TranscriptEditor.InsertionPoint?
+    private(set) var continuingDraft = false
     private(set) var editor: TranscriptEditor?
     private(set) var status = Status.idle {
         didSet { if oldValue != status { onStatusChange(status) } }
@@ -37,26 +43,33 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     var onStatusChange: (Status) -> Void = { _ in }
 
     init(bubble: BubbleController, pasteboard: NSPasteboard = .general,
+         focusProbe: @escaping FocusProbe = { [input = FocusedInput()] in await input.probe() },
          sourceFactory: @escaping SourceFactory = { Microphone(rate: $0, sink: $1, meter: $2) }) {
         self.bubble = bubble
         self.pasteboard = pasteboard
+        self.focusProbe = focusProbe
         self.sourceFactory = sourceFactory
         bubble.onAction = { [weak self] action in
-            guard let self, self.status == .listening(.menu) else { return }
-            self.finish(action)
+            self?.finish(action)
         }
     }
 
     func begin(engine: SpeechEngine, trigger: CaptureTrigger, at point: CGPoint) {
-        guard status == .idle else { return }
+        if status == .editing {
+            guard trigger == .middle, let editor, editor.canDictate(at: point) else { return }
+            continuingDraft = true
+            editor.setDictating(true)
+        } else if status != .idle { return }
         let id = UUID()
         token = id
-        offerEdit = false
+        action = .copy
+        writeAccess = continuingDraft ? .available : .noTarget
         latest = ""
         receivedAudio = false
         status = .listening(trigger)
         bubble.begin(at: point)
         display()
+        followFocus(id: id)
         let (stream, sink) = AudioStream.makeStream(bufferingPolicy: .bufferingOldest(512))
         source = sourceFactory(engine.rate, sink) { [weak self] level in
             guard let self, self.token == id, case .listening = self.status else { return }
@@ -74,7 +87,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
                     self.display()
                 }
                 guard let self, self.token == id else { return }
-                self.complete(text)
+                await self.complete(text, id: id)
             } catch {
                 guard let self, self.token == id else { return }
                 self.fail(error as? DictationFailure ?? .recognition)
@@ -89,18 +102,41 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         }
     }
 
+    private func followFocus(id: UUID) {
+        focusTask = Task { [weak self, focusProbe, continuingDraft] in
+            while !Task.isCancelled {
+                // The internal editor needs no Accessibility permission.
+                let input = continuingDraft ? .noTarget : await focusProbe()
+                guard let self, self.token == id, case .listening = self.status, !Task.isCancelled else { return }
+                self.focus = input
+                let access = continuingDraft
+                    ? (self.editor?.insertionPoint == nil ? WriteAccess.noTarget : .available)
+                    : input.access
+                if self.writeAccess != access {
+                    self.writeAccess = access
+                    self.display()
+                }
+                do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            }
+        }
+    }
+
     private func display() {
         switch status {
         case .idle, .editing: break
         case .listening(let trigger):
-            let hint = trigger == .middle ? "松开复制 · 拖动选择" : "菜单栏结束并复制"
+            let hint = continuingDraft ? "松开插入 · 拖动选择" :
+                (trigger == .middle ? "松开复制 · 拖动选择" : "菜单栏结束并复制")
             if receivedAudio || !latest.isEmpty {
-                bubble.show(.init(phase: .recording, title: "正在听写", text: latest, hint: hint, clickable: trigger == .menu))
+                bubble.show(.init(phase: .recording, title: continuingDraft ? "正在续写" : "正在听写",
+                                  text: latest, hint: hint, trigger: trigger, writeAccess: writeAccess))
             } else {
-                bubble.show(.init(phase: .preparing, title: "准备中", text: "正在开启麦克风…", hint: hint, clickable: trigger == .menu))
+                bubble.show(.init(phase: .preparing, title: "准备中", text: "正在开启麦克风…",
+                                  hint: hint, trigger: trigger, writeAccess: writeAccess))
             }
         case .finishing:
-            bubble.show(.init(phase: .finishing, title: offerEdit ? "正在准备编辑" : "正在识别",
+            let title = continuingDraft || action == .write ? "正在写入" : (action == .edit ? "正在准备编辑" : "正在识别")
+            bubble.show(.init(phase: .finishing, title: title,
                               text: latest.isEmpty ? "正在整理文字…" : latest))
         }
     }
@@ -119,7 +155,11 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     func finish(_ action: ReleaseAction = .copy) {
         guard case .listening = status, let id = token else { return }
         if action == .cancel { cancel(); return }
-        offerEdit = action == .edit
+        guard action != .write || writeAccess == .available else { return }
+        focusTask?.cancel()
+        focusTask = nil
+        self.action = action
+        if continuingDraft { draftPoint = editor?.insertionPoint }
         status = .finishing
         source?.end()
         source = nil
@@ -134,9 +174,12 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
 
     func cancel(silent: Bool = false) {
         let active = status != .idle
-        clear(cancelWorker: true)
+        let keepDraft = continuingDraft && !silent
+        clear(cancelWorker: true, next: keepDraft ? .editing : .idle)
         if silent {
             bubble.hide()
+        } else if keepDraft {
+            bubble.show(.init(phase: .info, title: "已取消本段", text: "原稿已保留"), dismissAfter: 1)
         } else if active {
             bubble.show(.init(phase: .info, title: "已取消", text: "剪贴板未更改"), dismissAfter: 1.2)
         }
@@ -144,8 +187,15 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
 
     private func clear(cancelWorker: Bool, next: Status = .idle) {
         token = nil
-        editor?.dismiss()
-        offerEdit = false
+        if next == .editing { editor?.setDictating(false) }
+        else { editor?.dismiss() }
+        continuingDraft = false
+        draftPoint = nil
+        action = .copy
+        focusTask?.cancel()
+        focusTask = nil
+        focus = .noTarget
+        writeAccess = .noTarget
         source?.end()
         source = nil
         if cancelWorker { worker?.cancel() }
@@ -157,19 +207,45 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         status = next
     }
 
-    private func complete(_ text: String) {
+    private func complete(_ text: String, id: UUID) async {
         guard status == .finishing else { fail(.interrupted); return }
-        if offerEdit { openEditor(text, incomplete: false); return }
-        clear(cancelWorker: false)
+        if continuingDraft {
+            let point = draftPoint
+            let select = action == .edit
+            clear(cancelWorker: false, next: .editing)
+            if !Transcript.meaningful(text) {
+                bubble.show(.init(phase: .info, title: "没有听清", text: "原稿已保留，请重新长按中键"), dismissAfter: 1.5)
+            } else if editor?.receive(text, at: point, select: select) == true {
+                bubble.hide()
+            } else {
+                bubble.show(.init(phase: .info, title: "光标位置已改变", text: "请回到编辑窗口选择插入位置"), dismissAfter: 2)
+            }
+            return
+        }
+        if action == .edit { openEditor(text, incomplete: false); return }
         guard Transcript.meaningful(text) else {
+            clear(cancelWorker: false)
             bubble.show(.init(phase: .info, title: "没有听清", text: "剪贴板未更改，请再试一次"),
                         dismissAfter: 2)
             return
         }
+        if action == .write {
+            var written = false
+            if case let .editable(insert) = focus { written = await insert(text) }
+            guard self.token == id, !Task.isCancelled else { return }
+            if written {
+                clear(cancelWorker: false)
+                bubble.show(.init(phase: .written, title: "已写入", text: text), dismissAfter: 1.2)
+            } else {
+                openEditor(text, incomplete: false, unconfirmedWrite: true)
+            }
+            return
+        }
+        clear(cancelWorker: false)
         copy(text)
     }
 
-    private func openEditor(_ text: String, incomplete: Bool) {
+    private func openEditor(_ text: String, incomplete: Bool, unconfirmedWrite: Bool = false) {
         clear(cancelWorker: incomplete, next: .editing)
         bubble.hide()
         let editor = self.editor ?? TranscriptEditor()
@@ -180,7 +256,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
             self.clear(cancelWorker: false)
             self.copy(text)
         }
-        editor.present(text, at: bubble.anchor, incomplete: incomplete)
+        editor.present(text, at: bubble.anchor, incomplete: incomplete, unconfirmedWrite: unconfirmedWrite)
     }
 
     private func copy(_ text: String) {
@@ -194,7 +270,12 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     }
 
     private func fail(_ error: DictationFailure) {
-        if status == .finishing, offerEdit {
+        if continuingDraft {
+            clear(cancelWorker: true, next: .editing)
+            bubble.show(.init(phase: .warning, title: "原稿已保留", text: error.localizedDescription), dismissAfter: 2.6)
+            return
+        }
+        if status == .finishing, action == .edit || (action == .write && Transcript.meaningful(latest)) {
             openEditor(latest, incomplete: true)
             return
         }

@@ -7,20 +7,31 @@ extension Suite {
         for above in [true, false] {
             let pointer = CGPoint(x: -1040, y: above ? 520 : 1125)
             var previous: ActionTargets?
-            for h in [122, 146, 170, 194] {
-                let rect = BubblePlacement.frame(for: .init(width: 334, height: h),
+            for count in 1...4 {
+                let text = Array(repeating: "测试", count: count).joined(separator: "\n")
+                let face = BubbleFace(state: .init(phase: .recording, title: "听写", text: text),
+                                      levels: LevelHistory(), feedback: ActionFeedback(), abovePointer: above)
+                let rect = BubblePlacement.frame(for: .init(width: 334, height: face.height),
                                                  pointer: pointer, visible: screen, abovePointer: above)
-                let buttons = ActionTargets(frame: rect, abovePointer: above)
+                let buttons = ActionTargets(frame: rect)
                 if let previous {
                     check(buttons.cancel == previous.cancel, "cancel target stays pinned")
                     check(buttons.edit == previous.edit, "edit target stays pinned")
+                    check(buttons.write == previous.write, "write target stays pinned")
                 }
                 previous = buttons
                 check(!buttons.cancel.intersects(buttons.edit), "no overlapping hit areas")
+                check(!buttons.edit.intersects(buttons.write), "write has its own hit area")
+                check(buttons.cancel.minY == rect.minY + ActionTargets.insetY, "always at bottom")
+                check(buttons.cancel.minY == buttons.edit.minY && buttons.edit.minY == buttons.write.minY, "same row")
+                check(buttons.write.width == buttons.cancel.width && buttons.edit.width == buttons.write.width, "equal width")
                 check(buttons.resolve(pointer) == .copy, "original point always copies")
                 check(buttons.resolve(buttons.cancel.center) == .cancel, "cancel center")
                 check(buttons.resolve(buttons.edit.center) == .edit, "edit center")
-                check(buttons.resolve(.init(x: rect.midX, y: buttons.edit.midY)) == .copy, "neutral gap")
+                check(buttons.resolve(buttons.write.center) == .write, "write center")
+                for x in [buttons.edit.minX - 5, buttons.write.minX - 5] {
+                    check(buttons.resolve(.init(x: x, y: buttons.edit.midY)) == .copy, "neutral gap")
+                }
                 check(buttons.resolve(.init(x: rect.midX, y: rect.midY)) == .copy, "text area copies")
             }
         }
@@ -34,7 +45,7 @@ extension Suite {
         let before = board.changeCount
         var fixture: FixtureSource!
         let bubble = BubbleController()
-        let dictation = Dictation(bubble: bubble, pasteboard: board) { _, sink, meter in
+        let dictation = Dictation(bubble: bubble, pasteboard: board, focusProbe: { .noTarget }) { _, sink, meter in
             fixture = FixtureSource(sink, meter: meter)
             return fixture
         }

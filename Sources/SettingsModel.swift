@@ -12,6 +12,7 @@ import ApplicationServices
     private let defaults: UserDefaults
     @Published private(set) var microphone: AVAuthorizationStatus = .notDetermined
     @Published private(set) var requestingAccess = false
+    @Published private(set) var accessibilityAllowed = false
     @Published private(set) var preparation: Preparation = .checking
     @Published private(set) var language: Language
     @Published var hold: HoldDuration {
@@ -46,6 +47,7 @@ import ApplicationServices
 
     func refresh() {
         microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+        accessibilityAllowed = AXIsProcessTrusted()
         loginStatus = SMAppService.mainApp.status
         onChange()
     }
@@ -60,10 +62,13 @@ import ApplicationServices
         protectionRequested = requested
         defaults.set(requested, forKey: "middleClickProtection")
         reconnectMouse()
-        if requested && !protectionActive {
-            let key = "AXTrustedCheckOptionPrompt"  // kAXTrustedCheckOptionPrompt is imported as a mutable C global.
-            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-        }
+        if requested && !protectionActive { requestAccessibility() }
+    }
+
+    func requestAccessibility() {
+        let key = "AXTrustedCheckOptionPrompt"  // kAXTrustedCheckOptionPrompt is a mutable C global.
+        accessibilityAllowed = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        if !accessibilityAllowed { showAccessibility() }
     }
 
     func showAccessibility() {
@@ -149,9 +154,10 @@ import ApplicationServices
     func showLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
     #if TESTING
-    func usePreviewState(_ auth: AVAuthorizationStatus, stage: Preparation) {
+    func usePreviewState(_ auth: AVAuthorizationStatus, stage: Preparation, accessibility: Bool = false) {
         microphone = auth
         preparation = stage
+        accessibilityAllowed = accessibility
     }
     #endif
 }

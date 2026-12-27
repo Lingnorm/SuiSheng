@@ -23,7 +23,7 @@ import SwiftUI
         window.appearance = NSAppearance(named: .aqua)
         try await Task.sleep(for: .milliseconds(200))
         try save(window.contentView!, directory.appendingPathComponent("settings.png"))
-        model.usePreviewState(.authorized, stage: .ready)
+        model.usePreviewState(.authorized, stage: .ready, accessibility: true)
         window.appearance = NSAppearance(named: .darkAqua)
         try await Task.sleep(for: .milliseconds(150))
         try save(window.contentView!, directory.appendingPathComponent("ready-dark.png"))
@@ -35,9 +35,9 @@ import SwiftUI
         panel.begin(at: CGPoint(x: 400, y: 320))
         for level in [0.28, 0.63, 0.39, 0.95, 0.71, 0.43, 0.22] { panel.meter(level) }
         let states = [
-            BubbleState(phase: .recording, title: "正在听写", text: "请把明天下午的会议改到星期五", hint: "松开复制 · 拖动选择"),
+            BubbleState(phase: .recording, title: "正在听写", text: "请把明天下午的会议改到星期五", hint: "松开复制 · 拖动选择", trigger: .middle, writeAccess: .available),
             BubbleState(phase: .copied, title: "已复制到剪贴板", text: "请把明天下午的会议改到星期五。", hint: "⌘ V 粘贴"),
-            BubbleState(phase: .recording, title: "正在听写", text: String(repeating: "开始说一段很长的话，今天的天气非常好。", count: 16) + "这是最后一句话。", hint: "松开复制 · 拖动选择")
+            BubbleState(phase: .recording, title: "正在听写", text: String(repeating: "开始说一段很长的话，今天的天气非常好。", count: 16) + "这是最后一句话。", hint: "松开复制 · 拖动选择", trigger: .middle)
         ]
         for (index, state) in states.enumerated() {
             panel.show(state)
@@ -47,6 +47,10 @@ import SwiftUI
         panel.hover(at: panel.targets!.cancel.center)
         try await Task.sleep(for: .milliseconds(80))
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("cancel.png"))
+        panel.show(states[0])
+        panel.hover(at: panel.targets!.write.center)
+        try await Task.sleep(for: .milliseconds(80))
+        try save(panel.testPanel.contentView!, directory.appendingPathComponent("write.png"))
         panel.begin(at: CGPoint(x: 300, y: NSScreen.main!.visibleFrame.maxY - 8))
         panel.show(states[0])
         panel.hover(at: panel.targets!.edit.center)

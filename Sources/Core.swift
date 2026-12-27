@@ -110,7 +110,19 @@ enum BubblePlacement {
     }
 }
 
-enum ReleaseAction: Equatable, Sendable { case copy, cancel, edit }
+enum ReleaseAction: Equatable, Sendable { case copy, cancel, edit, write }
+
+enum WriteAccess: Equatable, Sendable {
+    case available, noTarget, needsPermission
+
+    var help: String {
+        switch self {
+        case .available: "直接插入到光标处，替换选中的文字"
+        case .noTarget: "请先将光标放在可编辑的输入框内"
+        case .needsPermission: "在随声设置中允许辅助功能后，可写入其他应用"
+        }
+    }
+}
 
 /// Point geometry shared by the SwiftUI controls and the global mouse release
 /// handler. AppKit uses a bottom-left screen origin, even on secondary displays.
@@ -122,17 +134,20 @@ struct ActionTargets {
     static let extraHeight = height + gap
     let cancel: CGRect
     let edit: CGRect
+    let write: CGRect
 
-    init(frame: CGRect, abovePointer: Bool) {
-        let width = (frame.width - 2 * Self.insetX - Self.gap) / 2
-        let y = abovePointer ? frame.minY + Self.insetY : frame.maxY - Self.insetY - Self.height
+    init(frame: CGRect) {
+        let width = (frame.width - 2 * Self.insetX - 2 * Self.gap) / 3
+        let y = frame.minY + Self.insetY
         cancel = CGRect(x: frame.minX + Self.insetX, y: y, width: width, height: Self.height)
-        edit = CGRect(x: frame.maxX - Self.insetX - width, y: y, width: width, height: Self.height)
+        edit = CGRect(x: frame.midX - width / 2, y: y, width: width, height: Self.height)
+        write = CGRect(x: frame.maxX - Self.insetX - width, y: y, width: width, height: Self.height)
     }
 
     func resolve(_ point: CGPoint) -> ReleaseAction {
         if cancel.contains(point) { return .cancel }
         if edit.contains(point) { return .edit }
+        if write.contains(point) { return .write }
         return .copy
     }
 }
@@ -155,7 +170,7 @@ enum DictationFailure: LocalizedError, Equatable, Sendable {
 
 enum CaptureTrigger: Equatable, Sendable { case middle, menu }
 enum OverlayPhase: Equatable, Sendable {
-    case preparing, recording, finishing, copied, info, warning, example
+    case preparing, recording, finishing, copied, written, info, warning, example
     var offersActions: Bool { self == .preparing || self == .recording || self == .example }
 }
 
@@ -164,5 +179,7 @@ struct BubbleState: Equatable, Sendable {
     var title: String
     var text: String
     var hint = ""
-    var clickable = false
+    var trigger: CaptureTrigger?
+    var writeAccess: WriteAccess = .noTarget
+    var clickable: Bool { phase.offersActions && trigger != nil }
 }

@@ -135,8 +135,8 @@ import AVFoundation
             add(model.paused ? "恢复中键听写" : "暂停中键听写",
                 model.paused ? "play.circle" : "pause.circle", #selector(togglePause))
         case .listening:
-            add("结束并复制", "stop.circle", #selector(finishFromMenu))
-            add("编辑后复制…", "pencil", #selector(editFromMenu))
+            add(dictation.continuingDraft ? "插入草稿" : "结束并复制", "stop.circle", #selector(finishFromMenu))
+            add(dictation.continuingDraft ? "插入并选中本段" : "编辑后复制…", "pencil", #selector(editFromMenu))
             add("取消本次听写", "xmark.circle", #selector(cancelFromMenu))
         case .editing:
             add("显示编辑窗口", "pencil", #selector(showEditor))
@@ -180,8 +180,7 @@ import AVFoundation
     }
 
     private func start(_ trigger: CaptureTrigger) {
-        if dictation.status == .editing { mouse.reset(); showEditor(); return }
-        guard !model.paused, dictation.status == .idle else { mouse.reset(); return }
+        guard !model.paused, dictation.status == .idle || dictation.status == .editing else { mouse.reset(); return }
         exampleTask?.cancel()
         let point = NSEvent.mouseLocation
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
@@ -199,6 +198,7 @@ import AVFoundation
             return
         }
         dictation.begin(engine: engine, trigger: trigger, at: point)
+        if dictation.status == .editing { mouse.reset(); showEditor() }
     }
 
     private func preview() {
@@ -207,7 +207,7 @@ import AVFoundation
         let bubble = dictation.bubble
         bubble.begin(at: NSEvent.mouseLocation)
         exampleTask = Task {
-            let line = "拖到按钮上松开，可取消或编辑。"
+            let line = "先点输入框，再拖到「写入」松开中键。"
             let levels = [0.21, 0.56, 0.33, 0.88, 0.54, 0.16, 0.39]
             for i in 1...line.count {
                 guard !Task.isCancelled else { return }

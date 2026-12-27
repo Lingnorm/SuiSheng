@@ -44,12 +44,37 @@ private final class EditorPanel: NSPanel {
     private let panel: EditorPanel
     private let field = NSTextView()
     private let confirm = NSButton(title: "复制", target: nil, action: nil)
+    private let discard = NSButton(title: "取消", target: nil, action: nil)
     private let note = NSTextField(labelWithString: "")
     var onCommit: (String) -> Void = { _ in }
     var onCancel: () -> Void = {}
     private var originalEmpty = false
     private var partial = false
+    private var unconfirmedWrite = false
+    private var dictating = false
+    private var pending: (text: String, select: Bool)?
+    private var revision = 0
     private(set) var isEditing = false
+
+    struct InsertionPoint: Equatable {
+        let range: NSRange
+        let revision: Int
+    }
+
+    var insertionPoint: InsertionPoint? {
+        guard isEditing, panel.firstResponder === field, field.isEditable,
+              !field.hasMarkedText(), field.selectedRanges.count == 1 else { return nil }
+        #if !TESTING
+        guard panel.isKeyWindow else { return nil }
+        #endif
+        return InsertionPoint(range: field.selectedRange(), revision: revision)
+    }
+
+    func canDictate(at point: CGPoint) -> Bool {
+        guard isEditing, pending == nil, !dictating else { return false }
+        if !panel.isKeyWindow, panel.frame.contains(point) { bringForward() }
+        return insertionPoint != nil
+    }
 
     override init() {
         let size = NSSize(width: 390, height: 199)
@@ -117,10 +142,10 @@ private final class EditorPanel: NSPanel {
         note.font = .systemFont(ofSize: 12)
         note.textColor = .secondaryLabelColor
         root.addSubview(note)
-        let discard = NSButton(title: "取消", target: self, action: #selector(cancel))
+        discard.target = self
+        discard.action = #selector(cancel)
         discard.bezelStyle = .rounded
         discard.frame = NSRect(x: 219, y: 10, width: 75, height: 32)
-        discard.toolTip = "放弃本次编辑（Esc）"
         root.addSubview(discard)
         confirm.target = self
         confirm.action = #selector(commit)
@@ -133,10 +158,11 @@ private final class EditorPanel: NSPanel {
         root.addSubview(confirm)
     }
 
-    func present(_ text: String, at point: CGPoint, incomplete: Bool = false) {
+    func present(_ text: String, at point: CGPoint, incomplete: Bool = false, unconfirmedWrite: Bool = false) {
         isEditing = true
         originalEmpty = text.isEmpty
         partial = incomplete
+        self.unconfirmedWrite = unconfirmedWrite
         field.string = text
         field.undoManager?.removeAllActions()
         updateButtons()
@@ -161,6 +187,8 @@ private final class EditorPanel: NSPanel {
     func dismiss() {
         guard isEditing else { return }
         isEditing = false
+        dictating = false
+        pending = nil
         panel.orderOut(nil)
         field.string = ""
         field.undoManager?.removeAllActions()
@@ -171,28 +199,77 @@ private final class EditorPanel: NSPanel {
         return false
     }
 
-    func textDidChange(_ notification: Notification) { updateButtons() }
+    func textDidChange(_ notification: Notification) {
+        revision &+= 1
+        updateButtons()
+    }
+
+    func setDictating(_ active: Bool) {
+        dictating = active
+        updateButtons()
+    }
+
+    /// Never replace a selection the user made while the recognizer was
+    /// finalizing. In that case keep both the draft and the new segment.
+    @discardableResult
+    func receive(_ text: String, at point: InsertionPoint?, select: Bool) -> Bool {
+        guard isEditing else { return false }
+        guard let point, point == insertionPoint else {
+            pending = (text, select)
+            updateButtons()
+            return false
+        }
+        pending = nil
+        field.breakUndoCoalescing()
+        field.insertText(text, replacementRange: point.range)
+        field.breakUndoCoalescing()
+        if select {
+            field.setSelectedRange(NSRange(location: point.range.location, length: text.utf16.count))
+        }
+        field.scrollRangeToVisible(field.selectedRange())
+        updateButtons()
+        return true
+    }
 
     private func updateButtons() {
         let empty = field.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        confirm.isEnabled = !empty
-        if empty {
-            note.stringValue = originalEmpty ? "未听清，可直接输入文字" : "输入文字后即可复制"
+        confirm.isEnabled = !dictating && (!empty || pending != nil)
+        confirm.title = pending == nil ? "复制" : "插入"
+        confirm.toolTip = pending == nil ? "复制编辑后的文字（⌘↩）" : "在新光标位置插入这段听写（⌘↩）"
+        discard.toolTip = dictating || pending != nil ? "只取消本段听写（Esc）" : "放弃本次编辑（Esc）"
+        if dictating {
+            note.stringValue = "正在续写 · Esc 取消本段"
+        } else if pending != nil {
+            note.stringValue = "点选插入位置，再点「插入」"
+        } else if unconfirmedWrite {
+            note.stringValue = "未确认写入，请核对后复制"
+        } else if empty {
+            note.stringValue = originalEmpty ? "未听清，可长按中键重试" : "输入文字或长按中键续写"
         } else if partial {
             note.stringValue = "识别未完成，请核对后复制"
         } else {
-            note.stringValue = "Esc 取消    ⌘↩ 复制"
+            note.stringValue = "长按中键续写 · ⌘↩ 复制"
         }
     }
 
     @objc func commit() {
-        guard isEditing, !field.hasMarkedText(),
-              !field.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard isEditing, !dictating, !field.hasMarkedText() else { return }
+        if let pending {
+            bringForward()
+            receive(pending.text, at: insertionPoint, select: pending.select)
+            return
+        }
+        guard !field.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         onCommit(field.string)
     }
 
     @objc func cancel() {
         guard isEditing else { return }
+        if pending != nil {
+            pending = nil
+            updateButtons()
+            return
+        }
         onCancel()
     }
 
@@ -200,5 +277,7 @@ private final class EditorPanel: NSPanel {
     var testWindow: NSPanel { panel }
     var testField: NSTextView { field }
     var testCanConfirm: Bool { confirm.isEnabled }
+    var testNote: String { note.stringValue }
+    var testPending: String? { pending?.text }
     #endif
 }

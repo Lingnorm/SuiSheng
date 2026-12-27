@@ -78,7 +78,7 @@ struct SettingsView: View {
                     Spacer()
                     Button("恢复听写", action: model.resume)
                 } else {
-                    Text("按住鼠标中键说话，松开复制。拖到按钮上松开可取消或编辑。")
+                    Text("长按中键听写，松开复制。拖到按钮上松开可取消、编辑或写入。")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
@@ -144,6 +144,16 @@ struct SettingsView: View {
             separator
             SettingLine(icon: "timer", name: "长按时间") {
                 holdPicker
+            }
+            separator
+            SettingLine(icon: "text.cursor", name: "写入其他应用",
+                        note: model.accessibilityAllowed ? "聚焦可编辑的输入框后即可写入" : "需要辅助功能权限，编辑窗口内可直接续写") {
+                if model.accessibilityAllowed {
+                    Label("已允许", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .medium)).foregroundStyle(accent)
+                } else {
+                    Button("前往授权", action: model.requestAccessibility)
+                }
             }
             separator
             SettingLine(icon: "hand.raised", name: "防止长按误点", note: protectionNote) {

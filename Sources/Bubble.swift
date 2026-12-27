@@ -36,21 +36,25 @@ private struct Meter: View {
 
 @MainActor final class ActionFeedback: ObservableObject {
     @Published var highlighted = ReleaseAction.copy
+    @Published var overDisabledWrite = false
     var clicked: (ReleaseAction) -> Void = { _ in }
 
-    func highlight(_ action: ReleaseAction) {
+    func highlight(_ action: ReleaseAction, blocked: Bool = false) {
         if action != highlighted { highlighted = action }
+        if overDisabledWrite != blocked { overDisabledWrite = blocked }
     }
 }
 
 private struct ActionBar: View {
     @ObservedObject var feedback: ActionFeedback
-    let clickable: Bool
+    let state: BubbleState
 
     private func button(_ action: ReleaseAction, label: String, icon: String, color: Color) -> some View {
-        let hovered = feedback.highlighted == action
+        let available = action != .write || state.writeAccess == .available
+        let color = available ? color : Color.white.opacity(0.73)
+        let hovered = available && feedback.highlighted == action
         return Button {
-            if clickable { feedback.clicked(action) }
+            if state.clickable && available { feedback.clicked(action) }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: icon).font(.system(size: 12, weight: .semibold))
@@ -66,8 +70,13 @@ private struct ActionBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!available)
         .onHover { inside in
-            guard clickable else { return }
+            guard state.trigger == .menu else { return }
+            if !available {
+                feedback.highlight(.copy, blocked: inside)
+                return
+            }
             if inside { feedback.highlight(action) }
             else if feedback.highlighted == action { feedback.highlight(.copy) }
         }
@@ -78,6 +87,9 @@ private struct ActionBar: View {
         HStack(spacing: ActionTargets.gap) {
             button(.cancel, label: "取消", icon: "xmark", color: Color(red: 1, green: 0.66, blue: 0.64))
             button(.edit, label: "编辑", icon: "pencil", color: .seafoam)
+            button(.write, label: "写入", icon: "text.cursor", color: Color(red: 0.59, green: 0.81, blue: 1))
+                .help(state.writeAccess.help)
+                .accessibilityHint(state.writeAccess.help)
         }
     }
 }
@@ -89,7 +101,10 @@ struct BubbleFace: View {
     static let width: CGFloat = 334
     static let maxHeight = 150 + ActionTargets.extraHeight
     var height: CGFloat {
-        78 + CGFloat(lines.count - 1) * 24 + (state.phase.offersActions ? ActionTargets.extraHeight : 0)
+        // Below the pointer, reserve four rows so the bottom buttons never
+        // move out from under a user's mouse when partial results wrap.
+        if !abovePointer && state.phase.offersActions { return Self.maxHeight }
+        return 78 + CGFloat(lines.count - 1) * 24 + (state.phase.offersActions ? ActionTargets.extraHeight : 0)
     }
     let abovePointer: Bool
     @ObservedObject var feedback: ActionFeedback
@@ -142,18 +157,23 @@ struct BubbleFace: View {
         case .preparing: Image(systemName: "mic")
         case .recording, .example: Meter(levels: levels)
         case .finishing: Image(systemName: "ellipsis.circle")
-        case .copied: Image(systemName: "checkmark.circle.fill")
+        case .copied, .written: Image(systemName: "checkmark.circle.fill")
         case .info: Image(systemName: "info.circle")
         case .warning: Image(systemName: "exclamationmark.circle.fill")
         }
     }
 
     private var hint: String {
-        guard state.phase.offersActions, !state.clickable, state.phase != .example else { return state.hint }
+        if feedback.overDisabledWrite && state.writeAccess != .available {
+            if state.writeAccess == .needsPermission { return "写入需辅助功能权限" }
+            return "当前没有可写输入框"
+        }
+        guard state.trigger == .middle else { return state.hint }
         switch feedback.highlighted {
         case .copy: return state.hint
         case .cancel: return "松开取消"
         case .edit: return "松开编辑"
+        case .write: return state.writeAccess == .available ? "松开写入" : state.hint
         }
     }
 
@@ -188,12 +208,9 @@ struct BubbleFace: View {
 
     var body: some View {
         VStack(spacing: ActionTargets.gap) {
-            if !abovePointer && state.phase.offersActions {
-                ActionBar(feedback: feedback, clickable: state.clickable)
-            }
-            content
-            if abovePointer && state.phase.offersActions {
-                ActionBar(feedback: feedback, clickable: state.clickable)
+            content.frame(maxHeight: .infinity, alignment: .topLeading)
+            if state.phase.offersActions {
+                ActionBar(feedback: feedback, state: state)
             }
         }
         .padding(.horizontal, ActionTargets.insetX)
@@ -215,6 +232,11 @@ private final class PassivePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private final class BubbleHost: NSHostingView<BubbleFace> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var needsPanelToBecomeKey: Bool { false }
+}
+
 @MainActor final class BubbleController {
     private let levels = LevelHistory()
     private let feedback = ActionFeedback()
@@ -229,14 +251,19 @@ private final class PassivePanel: NSPanel {
 
     var targets: ActionTargets? {
         guard last?.phase.offersActions == true else { return nil }
-        return ActionTargets(frame: panel.frame, abovePointer: abovePointer)
+        return ActionTargets(frame: panel.frame)
     }
 
-    func action(at point: CGPoint) -> ReleaseAction { targets?.resolve(point) ?? .copy }
+    func action(at point: CGPoint) -> ReleaseAction {
+        let action = targets?.resolve(point) ?? .copy
+        if action == .write && last?.writeAccess != .available { return .copy }
+        return action
+    }
 
     func hover(at point: CGPoint) {
-        guard last?.phase.offersActions == true else { return }
-        feedback.highlight(action(at: point))
+        guard let targets else { return }
+        let action = action(at: point)
+        feedback.highlight(action, blocked: action == .copy && targets.write.contains(point))
     }
     private var dismissal: Task<Void, Never>?
     private var last: BubbleState?
@@ -255,7 +282,7 @@ private final class PassivePanel: NSPanel {
         panel.isReleasedWhenClosed = false
         panel.isExcludedFromWindowsMenu = true
         panel.isRestorable = false
-        host = NSHostingView(rootView: BubbleFace(state: .init(phase: .info, title: "", text: ""), levels: levels, feedback: feedback))
+        host = BubbleHost(rootView: BubbleFace(state: .init(phase: .info, title: "", text: ""), levels: levels, feedback: feedback))
         host.sizingOptions = []
         panel.contentView = host
     }
@@ -264,7 +291,7 @@ private final class PassivePanel: NSPanel {
         dismissal?.cancel()
         anchor = point
         // Reserve space on one side for the entire hold. Growth goes away
-        // from the pointer, keeping the two physical drop targets stationary.
+        // from the pointer, keeping all three drop targets stationary.
         let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
         abovePointer = point.y + 20 + BubbleFace.maxHeight <= (screen?.visibleFrame.maxY ?? 700) - 10
         feedback.highlight(.copy)
@@ -279,7 +306,9 @@ private final class PassivePanel: NSPanel {
         if last != state {
             let face = BubbleFace(state: state, levels: levels, feedback: feedback, abovePointer: abovePointer)
             panel.ignoresMouseEvents = !state.clickable
-            if !state.phase.offersActions { feedback.highlight(.copy) }
+            if !state.phase.offersActions || (feedback.highlighted == .write && state.writeAccess != .available) {
+                feedback.highlight(.copy)
+            }
             host.rootView = face
             let size = CGSize(width: BubbleFace.width, height: face.height)
             let screen = NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main
@@ -321,5 +350,6 @@ private final class PassivePanel: NSPanel {
     var testPanel: NSPanel { panel }
     var testState: BubbleState? { last }
     var testHover: ReleaseAction { feedback.highlighted }
+    var testOverDisabledWrite: Bool { feedback.overDisabledWrite }
     #endif
 }

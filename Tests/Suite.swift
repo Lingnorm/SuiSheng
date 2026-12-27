@@ -144,7 +144,7 @@ import Darwin
         let before = board.changeCount
         var fixture: FixtureSource!
         let bubble = BubbleController()
-        let dictation = Dictation(bubble: bubble, pasteboard: board) { _, sink, meter in
+        let dictation = Dictation(bubble: bubble, pasteboard: board, focusProbe: { .noTarget }) { _, sink, meter in
             fixture = FixtureSource(sink, meter: meter)
             return fixture
         }
@@ -209,6 +209,7 @@ import Darwin
         check(board.changeCount == copied + 1, "later recording can copy")
         check(board.string(forType: .string) == spoken, "no previous-session text leaked")
         try await dragIntegration(engine: engine, samples: samples, expected: spoken)
+        try await writingIntegration(engine: engine, samples: samples, expected: spoken)
         mouse.stop()
         bubble.hide()
     }
@@ -220,6 +221,7 @@ import Darwin
         gestures()
         layoutAndText()
         targets()
+        try await editorChecks()
         print("Static checks", passed)
         if CommandLine.arguments.count >= 2 {
             try await protection()
