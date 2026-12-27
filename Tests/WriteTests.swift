@@ -2,7 +2,7 @@ import AppKit
 import Speech
 
 /// Only this isolated fixture can receive the suite's transcripts.
-private actor FixtureInput {
+actor FixtureInput {
     var access = WriteAccess.needsPermission
     var identity = 0
     var probes = 0

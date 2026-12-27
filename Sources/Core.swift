@@ -131,6 +131,15 @@ enum ReleaseAction: Equatable, Sendable {
 enum WriteAccess: Equatable, Sendable {
     case available, preparing, noTarget, needsPermission
 
+    var unavailableReason: String? {
+        switch self {
+        case .available: nil
+        case .preparing: "未获取到光标"
+        case .noTarget: "无可写输入框"
+        case .needsPermission: "需辅助功能授权"
+        }
+    }
+
     var help: String {
         switch self {
         case .available: "直接插入到光标处，替换选中的文字"

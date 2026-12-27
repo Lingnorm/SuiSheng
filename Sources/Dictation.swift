@@ -165,7 +165,8 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
                                   hint: hint, trigger: trigger, writeAccess: writeAccess, inDraft: continuingDraft))
             }
         case .finishing:
-            let title = continuingDraft || action == .write ? "正在写入" : (action == .edit ? "正在准备编辑" : "正在识别")
+            let writing = continuingDraft || (action == .write && focus.destination != nil)
+            let title = writing ? "正在写入" : (action == .edit ? "正在准备编辑" : "正在识别")
             bubble.show(.init(phase: .finishing, title: title,
                               text: latest.isEmpty ? "正在整理文字…" : latest))
         }
@@ -189,8 +190,10 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         focusTask?.cancel()
         focusTask = nil
         if case .punctuate(let mark) = action {
+            // Releasing on a mark always ends the hold, even if the field
+            // vanished. The write path retains the text without auto-copying.
             ending = mark
-            self.action = .copy
+            self.action = .write
         } else {
             self.action = action
         }
@@ -304,6 +307,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     }
 
     private func finishWriting(_ text: String, result: WriteOutcome) {
+        let unavailable = writeAccess.unavailableReason
         clear(cancelWorker: false)
         switch result {
         case .requestedInWeChat:
@@ -311,7 +315,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         case .confirmed:
             bubble.show(.init(phase: .written, title: "已写入", text: text), dismissAfter: 1.2)
         case .sentUnverified, .unconfirmed:
-            offerRecovery(text, title: result == .sentUnverified ? "请核对输入框" : "未能写入")
+            offerRecovery(text, title: result == .sentUnverified ? "请核对输入框" : (unavailable ?? "未能写入"))
         }
     }
 
@@ -343,7 +347,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
             bubble.show(.init(phase: .warning, title: "原稿已保留", text: error.localizedDescription), dismissAfter: 2.6)
             return
         }
-        if status == .finishing, action == .write, Transcript.meaningful(latest) || !marks.isEmpty {
+        if status == .finishing, action == .write, Transcript.meaningful(latest) || !marks.isEmpty || ending != nil {
             let draft = latest
             clear(cancelWorker: true)
             offerRecovery(draft, title: "识别未完成", incomplete: true)

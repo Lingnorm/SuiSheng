@@ -39,7 +39,103 @@ extension Suite {
         check(ManualPunctuation.ending("得分 9.5", with: .exclamation) == "得分 9.5！", "preserve decimals")
     }
 
+    private static func punctuationWrites(engine: SpeechEngine, samples: [AnalyzerInput], expected: String) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        check(board.setString("保留剪贴板", forType: .string), "seed private board")
+        let before = board.changeCount
+        let bubble = BubbleController()
+        let target = FixtureInput()
+        var source: FixtureSource!
+        let dictation = Dictation(bubble: bubble, pasteboard: board, focusProbe: { await target.probe() }) { _, sink, meter in
+            source = FixtureSource(sink, meter: meter)
+            return source
+        }
+        let anchor = CGPoint(x: 500, y: 360)
+        func begin() async throws {
+            dictation.begin(engine: engine, trigger: .middle, at: anchor)
+            try await wait("punctuation sees the editable field") { bubble.testState?.writeAccess == .available }
+        }
+        func checkClipboard() {
+            check(board.changeCount == before && board.string(forType: .string) == "保留剪贴板",
+                  "punctuation never changes clipboard ownership or contents")
+        }
+
+        await target.change(.available)
+        var results: [String] = []
+        for mark in PunctuationMark.allCases {
+            try await begin()
+            let box = bubble.targets!.button(for: mark)
+            dictation.drag(to: box.center)
+            check(bubble.testHover == .punctuate(mark) && bubble.testHint == "松开加\(mark.name)并写入",
+                  "hover describes a direct write")
+            let prior = await target.writes
+            check(prior == results && source.ends == 0, "hover alone changes nothing")
+            dictation.release(at: box.center)
+            dictation.release(at: box.center)
+            try await wait("drop on a symbol") { dictation.status == .idle }
+            results.append(mark.rawValue)
+            let writes = await target.writes
+            check(writes == results && bubble.testState?.phase == .written && source.ends == 1,
+                  "standalone symbol inserted exactly once")
+            checkClipboard()
+        }
+
+        try await begin()
+        bubble.testMovePalette(to: .init(x: 24, y: 80))
+        dictation.drag(to: bubble.targets!.button(for: .period).center)
+        source.send(samples)
+        dictation.release(at: bubble.targets!.button(for: .question).center)
+        try await wait("release mark applied after speech finalization") { dictation.status == .idle }
+        results.append(ManualPunctuation.ending(expected, with: .question))
+        let final = await target.writes
+        check(final == results && bubble.testState?.text == results.last,
+              "the final release position wins even before the first partial")
+        checkClipboard()
+
+        for access in [WriteAccess.needsPermission, .preparing, .noTarget] {
+            try await begin()
+            let drop = bubble.targets!.button(for: .exclamation).center
+            dictation.drag(to: drop)
+            await target.change(access)
+            try await wait("target unavailable during hold") { bubble.testState?.writeAccess == access }
+            check(bubble.testHint.contains("松开暂存") && bubble.action(at: drop) == .punctuate(.exclamation),
+                  "unavailable release cannot become a copy")
+            if access == .noTarget { source.send(samples) }
+            dictation.release(at: drop)
+            await target.change(.available)
+            try await wait("unavailable punctuation release stops listening") { dictation.canRecover }
+            let retained = access == .noTarget ? ManualPunctuation.ending(expected, with: .exclamation) : "！"
+            check(bubble.reviewText == retained && bubble.testState?.title == access.unavailableReason,
+                  "keep the marked result without binding a new field")
+            checkClipboard()
+        }
+
+        try await begin()
+        source.send(samples)
+        dictation.release(at: bubble.targets!.button(for: .comma).center)
+        await target.change(.available)
+        try await wait("old selection invalidated during finalization") { dictation.canRecover }
+        check(bubble.reviewText == ManualPunctuation.ending(expected, with: .comma) &&
+              bubble.testState?.title == "未能写入", "moved selection preserves the text for recovery")
+        let unchanged = await target.writes
+        check(unchanged == results, "no stale write or retry in a different field")
+        checkClipboard()
+        dictation.cancel(silent: true)
+
+        try await begin()
+        bubble.testSelectMark(.comma)
+        dictation.drag(to: bubble.targets!.button(for: .question).center)
+        dictation.release(at: anchor)
+        try await wait("ordinary release after a click") { dictation.status == .idle }
+        let afterCopy = await target.writes
+        check(afterCopy == results && board.changeCount == before + 1 && board.string(forType: .string) == "，",
+              "moving off the mark preserves ordinary release behavior")
+    }
+
     static func punctuationIntegration(engine: SpeechEngine, samples: [AnalyzerInput], expected: String) async throws {
+        try await punctuationWrites(engine: engine, samples: samples, expected: expected)
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let bubble = BubbleController()
@@ -53,24 +149,6 @@ extension Suite {
         func begin(_ trigger: CaptureTrigger = .middle) {
             dictation.begin(engine: engine, trigger: trigger, at: anchor)
         }
-        for mark in PunctuationMark.allCases {
-            let before = board.changeCount
-            begin()
-            let box = bubble.targets!.button(for: mark)
-            dictation.drag(to: box.center)
-            check(bubble.testHover == .punctuate(mark), "hover a manual mark")
-            check(board.changeCount == before && source.ends == 0, "hover alone changes nothing")
-            dictation.release(at: box.center)
-            try await wait("drop on a symbol") { dictation.status == .idle }
-            check(board.changeCount == before + 1 && board.string(forType: .string) == mark.rawValue,
-                  "standalone symbol copied exactly once")
-        }
-        begin()
-        source.send(samples)
-        dictation.release(at: bubble.targets!.button(for: .question).center)
-        try await wait("release mark applied after speech finalization") { dictation.status == .idle }
-        check(board.string(forType: .string) == ManualPunctuation.ending(expected, with: .question),
-              "release marks the final result, even before the first partial")
         let before = board.changeCount
         begin(.menu)
         bubble.testSelectMark(.comma)
@@ -84,6 +162,8 @@ extension Suite {
         editor.testField.string = "原文"
         editor.testField.setSelectedRange(NSRange(location: 1, length: 0))
         begin()
+        dictation.drag(to: bubble.targets!.button(for: .exclamation).center)
+        check(bubble.testHint == "松开加感叹号并插入", "draft release is local")
         dictation.release(at: bubble.targets!.button(for: .exclamation).center)
         try await wait("supplement the draft with a symbol") { dictation.status == .editing }
         check(editor.testField.string == "原！文" && board.changeCount == before, "insert only at draft caret")
@@ -95,15 +175,16 @@ extension Suite {
         begin()
         try await wait("mock web input ready") { bubble.testState?.writeAccess == .available }
         source.send(samples)
-        bubble.onAction(.write)
+        dictation.release(at: bubble.targets!.button(for: .question).center)
         try await wait("unverified write opens a passive review") { dictation.canRecover }
-        check(!editor.isEditing && bubble.testState?.title == "请核对输入框" && bubble.reviewText == expected,
+        let submitted = ManualPunctuation.ending(expected, with: .question)
+        check(!editor.isEditing && bubble.testState?.title == "请核对输入框" && bubble.reviewText == submitted,
               "no automatic editor or leaked punctuation")
         let attempts = await target.attempts
-        check(attempts == [expected] && board.changeCount == before, "one attempt with untouched clipboard")
+        check(attempts == [submitted] && board.changeCount == before, "one attempt with untouched clipboard")
         bubble.hide()
         dictation.recoverDraft()
-        check(editor.isEditing && editor.testField.string == expected && !editor.testCanWrite && !dictation.canRecover,
+        check(editor.isEditing && editor.testField.string == submitted && !editor.testCanWrite && !dictation.canRecover,
               "recover after the bubble disappears, without replaying")
         editor.cancel()
         begin()
@@ -115,7 +196,7 @@ extension Suite {
         editor.writeBack()
         try await wait("the web field did not confirm the edited text") { dictation.canRecover }
         let afterEdit = await target.attempts
-        check(!editor.isEditing && afterEdit == [expected, "编辑后的文字！"] && board.changeCount == before,
+        check(!editor.isEditing && afterEdit == [submitted, "编辑后的文字！"] && board.changeCount == before,
               "an unverified edit never reopens or writes a second time")
         bubble.onAction(.edit)
         check(editor.isEditing && editor.testField.string == "编辑后的文字！" && !editor.testCanWrite,

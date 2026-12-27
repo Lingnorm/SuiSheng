@@ -298,7 +298,7 @@ struct BubbleFace: View {
         }
     }
 
-    private var hint: String {
+    fileprivate var hint: String {
         if feedback.overDisabledWrite && state.writeAccess != .available {
             if state.writeAccess == .needsPermission { return "写入需辅助功能权限" }
             if state.writeAccess == .preparing { return "等待输入框 · 松开复制" }
@@ -311,7 +311,9 @@ struct BubbleFace: View {
         case .edit: return "松开编辑"
         case .write: return state.writeAccess == .available ? "松开写入" : state.hint
         case .punctuate(let mark):
-            return state.inDraft ? "松开加\(mark.name)并插入" : "松开加\(mark.name)并复制"
+            if state.inDraft { return "松开加\(mark.name)并插入" }
+            if let reason = state.writeAccess.unavailableReason { return "\(reason) · 松开暂存" }
+            return "松开加\(mark.name)并写入"
         }
     }
 
@@ -591,6 +593,7 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
     func testSelectMark(_ mark: PunctuationMark) { paletteHost.rootView.select(mark) }
     func testMovePalette(to point: CGPoint?, finished: Bool = true) { movePalette(to: point, finished: finished) }
     var testState: BubbleState? { last }
+    var testHint: String { host.rootView.hint }
     var testHover: ReleaseAction { feedback.highlighted }
     var testOverDisabledWrite: Bool { feedback.overDisabledWrite }
     #endif
