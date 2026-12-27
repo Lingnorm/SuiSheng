@@ -1,0 +1,11 @@
+.DS_Store
+.AppleDouble
+._*
+/build/
+/.build/
+/dist/
+/renders/
+*.app/
+*.dSYM/
+*.xcuserstate
+xcuserdata/
