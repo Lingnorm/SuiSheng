@@ -100,6 +100,43 @@ import ApplicationServices
             print("PASS one dispatch despite web changes", name, outcome)
         }
 
+        for name in ["field", "area", "caret", "empty", "rich", "nested", "cm", "cmCaret", "cmEmpty",
+                     "deferred", "rerender", "discarded"] {
+            let field = try await target(name)
+            let result = await field.deleteBackward()
+            let empty = name == "empty" || name == "cmEmpty"
+            let ambiguous = name == "discarded" || name == "rerender"
+            let expected: DeletionOutcome = empty ? .atStart : ambiguous ? .unverified : .deleted
+            let text = empty ? "" : name == "discarded" ? "前🙂后" :
+                (["caret", "cmCaret"].contains(name) ? "🙂后" : "前后")
+            let actual = try value()
+            guard result == expected, actual == text else {
+                throw Failure("backspace in \(name) returned \(result), text=\(actual)")
+            }
+            if !name.hasPrefix("cm") {
+                guard try send("attempts") == (empty ? "0" : "1") else { throw Failure("repeated delete in \(name)") }
+            }
+            print("PASS backspace", name, result)
+        }
+        for name in ["empty", "field", "cm"] {
+            let field = try await target(name)
+            guard await field.insert(" ") == .confirmed, try value() == expected(name, " ")
+            else { throw Failure("space in \(name)") }
+            print("PASS literal space", name)
+        }
+        let blank = try await target("empty")
+        guard await blank.insert(" ") == .confirmed, let second = await reader.probe().destination,
+              await second.insert(" ") == .confirmed, try value() == "  ", try send("attempts") == "2"
+        else { throw Failure("two separate spaces became punctuation") }
+        print("PASS two consecutive spaces in one field")
+        guard let third = await reader.probe().destination else { throw Failure("missing second caret") }
+        let pending = Task { await third.insert(" ") }
+        try await Task.sleep(for: .milliseconds(45))
+        guard try send("move") == "ready", await pending.value == .unconfirmed,
+              try value() == "  ", try send("attempts") == "2"
+        else { throw Failure("stale space after caret changed") }
+        print("PASS delayed space rechecks caret")
+
         for name in ["cm", "cmCaret", "cmLines", "richBox", "field"] {
             let field = try await target(name)
             var completed = false
@@ -134,7 +171,8 @@ import ApplicationServices
         for (name, change) in [("field", "field"), ("cm", "move"), ("cm", "richBox")] {
             let original = try await target(name)
             try await load(change)
-            guard !(await original.isCurrent()), await original.insert("错误") == .unconfirmed,
+            guard !(await original.isCurrent()), await original.deleteBackward() == .unavailable,
+                  await original.insert("错误") == .unconfirmed,
                   try value() == "前🙂后" else { throw Failure("stale \(name) after \(change)") }
             print("PASS stale destination rejected", name, change)
         }

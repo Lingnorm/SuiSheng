@@ -16,6 +16,7 @@
   const mode = location.hash.slice(1)
   const controls = {
     field: '<input value="前🙂后">',
+    space: '<input value="前🙂后">',
     readonly: '<textarea readonly>前🙂后</textarea>',
     password: '<input type="password">',
     roleOnly: '<div role="textbox" tabindex="0">前🙂后</div>'
@@ -30,7 +31,7 @@
     if (field.setSelectionRange && mode !== 'password') field.setSelectionRange(1, 3)
     if (field.isContentEditable && mode !== 'empty') {
       const text = field.firstChild.firstChild
-      window.getSelection().setBaseAndExtent(text, 1, text, mode === 'caret' ? 1 : 3)
+      window.getSelection().setBaseAndExtent(text, mode === 'backspace' ? 3 : 1, text, mode === 'caret' ? 1 : 3)
     }
   }
   selectSample()

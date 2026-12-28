@@ -300,6 +300,21 @@ private final class DraftTextView: NSTextView {
         return true
     }
 
+    func deleteBackward(at point: InsertionPoint?) -> DeletionOutcome {
+        guard let point, point == insertionPoint, pending == nil else { return .unavailable }
+        var range = point.range
+        if range.length == 0 {
+            guard range.location > 0 else { return .atStart }
+            range = (field.string as NSString).rangeOfComposedCharacterSequence(at: range.location - 1)
+        }
+        field.breakUndoCoalescing()
+        field.insertText("", replacementRange: range)
+        field.breakUndoCoalescing()
+        field.scrollRangeToVisible(field.selectedRange())
+        updateButtons()
+        return .deleted
+    }
+
     private func updateButtons() {
         let composing = field.hasMarkedText()
         let ready = !dictating && !writing && !composing

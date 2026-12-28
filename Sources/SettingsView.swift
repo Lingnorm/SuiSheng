@@ -78,7 +78,7 @@ struct SettingsView: View {
                     Spacer()
                     Button("恢复听写", action: model.resume)
                 } else {
-                    Text("长按中键听写，原位松开复制，拖到标点上松开可直接写入。\n左键点标点可继续说。拖动横条移动标点栏，双击归位。")
+                    Text("长按中键听写，原位松开复制。左侧为空格和退格，右侧为标点。\n拖到图标上松开可写入。拖动横条移动侧栏，双击归位。")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .lineSpacing(3)

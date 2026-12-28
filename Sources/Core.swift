@@ -123,9 +123,70 @@ enum BubblePlacement {
     }
 }
 
+enum PaletteKey: Hashable, Sendable {
+    case space, deleteBackward
+    case mark(PunctuationMark)
+
+    var name: String {
+        switch self {
+        case .space: "空格"
+        case .deleteBackward: "删除"
+        case .mark(let mark): mark.name
+        }
+    }
+
+    var side: PaletteSide {
+        if case .mark = self { return .right }
+        return .left
+    }
+}
+
+enum PaletteSide: CaseIterable, Sendable {
+    case left, right
+
+    private static let editing: [PaletteKey] = [.space, .deleteBackward]
+    private static let punctuation = PunctuationMark.allCases.map(PaletteKey.mark)
+
+    var keys: [PaletteKey] {
+        switch self {
+        case .left: Self.editing
+        case .right: Self.punctuation
+        }
+    }
+
+    var name: String { self == .left ? "编辑栏" : "标点栏" }
+}
+
 enum ReleaseAction: Equatable, Sendable {
     case copy, cancel, edit, write
-    case punctuate(PunctuationMark)
+    case key(PaletteKey)
+}
+
+enum DeletionTarget: Equatable, Sendable {
+    case unavailable, atStart, previousCharacter, selection
+
+    init(range: NSRange?) {
+        guard let range, range.location != NSNotFound, range.location >= 0, range.length >= 0 else {
+            self = .unavailable
+            return
+        }
+        if range.length > 0 { self = .selection }
+        else { self = range.location == 0 ? .atStart : .previousCharacter }
+    }
+
+    func hint(for trigger: CaptureTrigger) -> String {
+        let verb = trigger == .middle ? "松开" : "点击"
+        return switch self {
+        case .unavailable: "未确认光标，无法删除"
+        case .atStart: "光标已在开头"
+        case .previousCharacter: "\(verb)删除前一个字"
+        case .selection: "\(verb)删除选中文字"
+        }
+    }
+}
+
+enum DeletionOutcome: Equatable, Sendable {
+    case deleted, atStart, unavailable, unverified
 }
 
 enum WriteAccess: Equatable, Sendable {
@@ -150,43 +211,61 @@ enum WriteAccess: Equatable, Sendable {
     }
 }
 
-/// Independent screen-space geometry. Reserve the entire possible height of
-/// the transcript so a custom palette cannot be covered as the text grows.
+/// Both palettes use the same grip, button spacing and screen coordinates.
+/// Anchor them to the shortest bubble so neither slides as text wraps.
 enum PalettePlacement {
     static let gap: CGFloat = 10
     static let width: CGFloat = 46
     static let handle: CGFloat = 21
     static let bottom: CGFloat = 9
-    static let markWidth: CGFloat = 34
-    static let markHeight: CGFloat = 28
-    static let markGap: CGFloat = 2
-    static let height = handle + 4 * markHeight + 3 * markGap + bottom
-    static let size = CGSize(width: width, height: height)
+    static let buttonWidth: CGFloat = 34
+    static let buttonHeight: CGFloat = 28
+    static let buttonGap: CGFloat = 2
+    static let height = size(for: .right).height
 
-    static func clamped(_ origin: CGPoint, visible: CGRect) -> CGRect {
+    static func size(for side: PaletteSide) -> CGSize {
+        let count = CGFloat(side.keys.count)
+        return CGSize(width: width, height: handle + count * buttonHeight + (count - 1) * buttonGap + bottom)
+    }
+
+    static func clamped(_ origin: CGPoint, for side: PaletteSide, visible: CGRect) -> CGRect {
         let area = visible.insetBy(dx: 10, dy: 10)
-        let x = min(max(origin.x, area.minX), area.maxX - width)
-        let y = min(max(origin.y, area.minY), area.maxY - height)
+        let size = size(for: side)
+        let x = min(max(origin.x, area.minX), area.maxX - size.width)
+        let y = min(max(origin.y, area.minY), area.maxY - size.height)
         return CGRect(origin: CGPoint(x: x.rounded(), y: y.rounded()), size: size)
     }
 
     static func frames(body: CGRect, maxHeight: CGFloat, pointer: CGPoint, visible: CGRect,
-                       custom: CGPoint?) -> (body: CGRect, palette: CGRect) {
+                       custom: [PaletteSide: CGPoint] = [:]) -> (body: CGRect, left: CGRect, right: CGRect) {
         let area = visible.insetBy(dx: 10, dy: 10)
+        let margin = width + gap
         var adjusted = body
-        let available = area.width - gap - width
-        adjusted.size.width = min(body.width, max(1, available))
-        adjusted.origin.x = min(body.minX, area.maxX - width - gap - adjusted.width)
+        adjusted.size.width = min(body.width, max(1, area.width - 2 * margin))
+        adjusted.origin.x = min(max(body.minX, area.minX + margin), area.maxX - margin - adjusted.width)
         let reserved = CGRect(origin: adjusted.origin, size: CGSize(width: adjusted.width, height: maxHeight))
-        if let custom, visible.contains(custom) {
-            let moved = clamped(custom, visible: visible)
-            if !moved.intersects(reserved.insetBy(dx: -6, dy: -6)),
-               !moved.insetBy(dx: -12, dy: -12).contains(pointer) {
-                return (adjusted, moved)
-            }
+        let defaultLeft = clamped(CGPoint(x: adjusted.minX - margin,
+                                          y: adjusted.minY + (height - size(for: .left).height) / 2),
+                                  for: .left, visible: visible)
+        let defaultRight = clamped(CGPoint(x: adjusted.maxX + gap, y: adjusted.minY), for: .right, visible: visible)
+
+        func saved(_ side: PaletteSide) -> CGRect? {
+            guard let origin = custom[side], visible.contains(origin) else { return nil }
+            let frame = clamped(origin, for: side, visible: visible)
+            guard !frame.intersects(reserved.insetBy(dx: -6, dy: -6)),
+                  !frame.insetBy(dx: -12, dy: -12).contains(pointer) else { return nil }
+            return frame
         }
-        let palette = clamped(CGPoint(x: adjusted.maxX + gap, y: adjusted.minY), visible: visible)
-        return (adjusted, palette)
+        var left = saved(.left) ?? defaultLeft
+        var right = saved(.right) ?? defaultRight
+        if left.intersects(right.insetBy(dx: -6, dy: -6)) {
+            // A saved location can collide with the other bar's fallback
+            // on a different display. Leave both reachable.
+            if !defaultLeft.intersects(right.insetBy(dx: -6, dy: -6)) { left = defaultLeft }
+            else if !defaultRight.intersects(left.insetBy(dx: -6, dy: -6)) { right = defaultRight }
+            else { (left, right) = (defaultLeft, defaultRight) }
+        }
+        return (adjusted, left, right)
     }
 }
 
@@ -201,10 +280,12 @@ struct ActionTargets {
     let cancel: CGRect
     let edit: CGRect
     let write: CGRect
-    let palette: CGRect
+    let left: CGRect
+    let right: CGRect
 
-    init(frame: CGRect, palette: CGRect) {
-        self.palette = palette
+    init(frame: CGRect, left: CGRect, right: CGRect) {
+        self.left = left
+        self.right = right
         let width = (frame.width - 2 * Self.insetX - 2 * Self.gap) / 3
         let y = frame.minY + Self.insetY
         cancel = CGRect(x: frame.minX + Self.insetX, y: y, width: width, height: Self.height)
@@ -212,21 +293,23 @@ struct ActionTargets {
         write = CGRect(x: frame.maxX - Self.insetX - width, y: y, width: width, height: Self.height)
     }
 
-    func button(for mark: PunctuationMark) -> CGRect {
-        let index = PunctuationMark.allCases.firstIndex(of: mark) ?? 0
-        let offset = CGFloat(PunctuationMark.allCases.count - 1 - index) *
-            (PalettePlacement.markHeight + PalettePlacement.markGap)
-        return CGRect(x: palette.midX - PalettePlacement.markWidth / 2,
-                      y: palette.minY + PalettePlacement.bottom + offset,
-                      width: PalettePlacement.markWidth, height: PalettePlacement.markHeight)
+    func button(for mark: PunctuationMark) -> CGRect { button(for: .mark(mark)) }
+
+    func button(for key: PaletteKey) -> CGRect {
+        let frame = key.side == .left ? left : right
+        let index = key.side.keys.firstIndex(of: key)!
+        let offset = CGFloat(index) * (PalettePlacement.buttonHeight + PalettePlacement.buttonGap)
+        return CGRect(x: frame.midX - PalettePlacement.buttonWidth / 2,
+                      y: frame.maxY - PalettePlacement.handle - PalettePlacement.buttonHeight - offset,
+                      width: PalettePlacement.buttonWidth, height: PalettePlacement.buttonHeight)
     }
 
     func resolve(_ point: CGPoint) -> ReleaseAction {
         if cancel.contains(point) { return .cancel }
         if edit.contains(point) { return .edit }
         if write.contains(point) { return .write }
-        for mark in PunctuationMark.allCases where button(for: mark).contains(point) {
-            return .punctuate(mark)
+        for side in PaletteSide.allCases where (side == .left ? left : right).contains(point) {
+            for key in side.keys where button(for: key).contains(point) { return .key(key) }
         }
         return .copy
     }
@@ -263,5 +346,7 @@ struct BubbleState: Equatable, Sendable {
     var trigger: CaptureTrigger?
     var writeAccess: WriteAccess = .noTarget
     var inDraft = false
+    var deletion: DeletionTarget = .unavailable
+    var clickedKey: PaletteKey?
     var clickable: Bool { (phase.offersActions && trigger != nil) || phase.offersRecovery }
 }

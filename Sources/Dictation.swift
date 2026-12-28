@@ -29,16 +29,19 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
     private var watchdog: Task<Void, Never>?
     private var token: UUID?
     private var speech = ""
-    private var marks = ManualPunctuation()
-    private var ending: PunctuationMark?
+    private var edits = ManualEdits()
+    private var ending: PaletteKey?
+    private var clickedKey: PaletteKey?
+    private var requestsDeletion = false
+    private var deletionTarget = DeletionTarget.unavailable
     private var latest: String { rendered(speech) }
     private var retainedDraft: (text: String, incomplete: Bool)?
     var canRecover: Bool { status == .idle && retainedDraft != nil }
 
     private func rendered(_ text: String) -> String {
-        let marked = marks.applying(to: text)
+        let marked = edits.applying(to: text)
         guard let ending else { return marked }
-        return ManualPunctuation.ending(marked, with: ending)
+        return ManualEdits.ending(marked, with: ending)
     }
     private var receivedAudio = false
     private var action = ReleaseAction.copy
@@ -63,11 +66,16 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         self.sourceFactory = sourceFactory
         bubble.onAction = { [weak self] action in
             guard let self else { return }
-            if case .punctuate(let mark) = action, case .listening = self.status {
-                // A click keeps the microphone open. Drag-and-release is
-                // handled separately in finish, against the final transcript.
-                self.marks.choose(mark, after: self.speech)
-                self.display()
+            if case .key(let key) = action, case .listening(let trigger) = self.status {
+                if key == .deleteBackward && self.latest.isEmpty {
+                    // Finalize first. The first words can arrive after a click.
+                    self.clickedKey = nil
+                    self.finish(action)
+                } else {
+                    self.edits.choose(key, after: self.speech)
+                    self.clickedKey = trigger == .middle && key.side == .left ? key : nil
+                    self.display()
+                }
             } else if action == .copy, self.status == .idle, let text = self.bubble.reviewText {
                 self.retainedDraft = nil
                 self.copy(text)
@@ -90,6 +98,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         action = .copy
         focus = continuingDraft ? .noTarget : .preparing
         writeAccess = continuingDraft ? .available : .preparing
+        deletionTarget = DeletionTarget(range: continuingDraft ? editor?.insertionPoint?.range : nil)
         retainedDraft = nil
         speech = ""
         receivedAudio = false
@@ -111,6 +120,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
                 let text = try await engine.transcribe(stream) { [weak self] text in
                     guard let self, self.token == id else { return }
                     self.speech = text
+                    if !text.isEmpty { self.requestsDeletion = false }
                     self.display()
                 }
                 guard let self, self.token == id else { return }
@@ -137,11 +147,13 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
                 guard let self, self.token == id, case .listening = self.status, !Task.isCancelled else { return }
                 let channelChanged = self.focus.destination?.isWeChat != input.destination?.isWeChat
                 self.focus = input
-                let access = continuingDraft
-                    ? (self.editor?.insertionPoint == nil ? WriteAccess.noTarget : .available)
-                    : input.access
-                if self.writeAccess != access || channelChanged {
+                let point = continuingDraft ? self.editor?.insertionPoint : nil
+                let access = continuingDraft ? (point == nil ? WriteAccess.noTarget : .available) : input.access
+                let deletion = continuingDraft ? DeletionTarget(range: point?.range)
+                    : input.destination?.deletionTarget ?? .unavailable
+                if self.writeAccess != access || channelChanged || self.deletionTarget != deletion {
                     self.writeAccess = access
+                    self.deletionTarget = deletion
                     self.display()
                 }
                 do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
@@ -157,24 +169,31 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
                 focus.destination?.isWeChat == true ? "微信兼容写入 · 请核对" :
                 continuingDraft ? "松开插入 · 拖动选择" :
                 (trigger == .middle ? "松开复制 · 拖动选择" : "菜单栏结束并复制")
-            if receivedAudio || !latest.isEmpty {
+            let text = latest
+            if receivedAudio || !edits.isEmpty || !text.isEmpty {
                 bubble.show(.init(phase: .recording, title: continuingDraft ? "正在续写" : "正在听写",
-                                  text: latest, hint: hint, trigger: trigger, writeAccess: writeAccess,
-                                  inDraft: continuingDraft))
+                                  text: text, hint: hint, trigger: trigger, writeAccess: writeAccess,
+                                  inDraft: continuingDraft, deletion: deletionTarget, clickedKey: clickedKey))
             } else {
                 bubble.show(.init(phase: .preparing, title: "准备中", text: "正在开启麦克风…",
-                                  hint: hint, trigger: trigger, writeAccess: writeAccess, inDraft: continuingDraft))
+                                  hint: hint, trigger: trigger, writeAccess: writeAccess, inDraft: continuingDraft,
+                                  deletion: deletionTarget))
             }
         case .finishing:
             let writing = continuingDraft || (action == .write && focus.destination != nil)
-            let title = writing ? "正在写入" : (action == .edit ? "正在准备编辑" : "正在识别")
-            bubble.show(.init(phase: .finishing, title: title,
-                              text: latest.isEmpty ? "正在整理文字…" : latest))
+            let title = requestsDeletion ? "正在确认" :
+                writing ? "正在写入" : (action == .edit ? "正在准备编辑" : "正在识别")
+            let text = latest
+            bubble.show(.init(phase: .finishing, title: title, text: text.isEmpty ? "正在整理文字…" : text))
         }
     }
 
     func drag(to point: CGPoint) {
         guard status == .listening(.middle) else { return }
+        if let clickedKey, bubble.action(at: point) != .key(clickedKey) {
+            self.clickedKey = nil
+            display()
+        }
         bubble.hover(at: point)
     }
 
@@ -190,16 +209,23 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         guard action != .write || writeAccess == .available else { return }
         focusTask?.cancel()
         focusTask = nil
-        if case .punctuate(let mark) = action {
-            // Releasing on a mark always ends the hold, even if the field
-            // vanished. The write path retains the text without auto-copying.
-            ending = mark
+        if case .key(let key) = action {
+            // A click followed by a middle release on the same icon is one
+            // edit. Only a deliberate Backspace on a blank segment may reach
+            // the target. Never delete there just because the last word went away.
+            if clickedKey != key {
+                requestsDeletion = key == .deleteBackward && latest.isEmpty
+                ending = key
+            }
             self.action = .write
         } else {
             self.action = action
         }
         if focus.destination?.isWeChat == true { chatHandoff = WeChatInput.Handoff() }
-        if continuingDraft { draftPoint = editor?.insertionPoint }
+        if continuingDraft {
+            draftPoint = editor?.insertionPoint
+            deletionTarget = DeletionTarget(range: draftPoint?.range)
+        }
         status = .finishing
         source?.end()
         source = nil
@@ -244,23 +270,41 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         watchdog?.cancel()
         watchdog = nil
         speech = ""
-        marks = ManualPunctuation()
+        edits = ManualEdits()
         ending = nil
+        clickedKey = nil
+        requestsDeletion = false
+        deletionTarget = .unavailable
         retainedDraft = nil
         receivedAudio = false
         status = next
     }
 
+    private func hasContent(_ text: String) -> Bool {
+        !text.isEmpty && (!edits.isEmpty || ending != nil || Transcript.meaningful(text))
+    }
+
     private func complete(_ recognized: String, id: UUID) async {
         guard status == .finishing else { fail(.interrupted); return }
+        if requestsDeletion && recognized.isEmpty {
+            await deleteAtDestination(id: id)
+            return
+        }
         let text = rendered(recognized)
-        let hasContent = Transcript.meaningful(text) || !marks.isEmpty || ending != nil
+        // Only the active hold knows whether a space or mark was explicit.
+        // Snapshot this before clearing the session to return to the draft.
+        let keep = hasContent(text)
+        if text.isEmpty && (ending == .deleteBackward || !edits.isEmpty) && action != .edit {
+            clear(cancelWorker: false, next: continuingDraft ? .editing : .idle)
+            bubble.show(.init(phase: .info, title: "本段已清空", text: "原文和剪贴板未更改"), dismissAfter: 1.3)
+            return
+        }
         if chatHandoff?.unchanged == false { focus = .noTarget }
         if continuingDraft {
             let point = draftPoint
             let select = action == .edit
             clear(cancelWorker: false, next: .editing)
-            if !hasContent {
+            if !keep {
                 bubble.show(.init(phase: .info, title: "没有听清", text: "原稿已保留，请重新长按中键"), dismissAfter: 1.5)
             } else if editor?.receive(text, at: point, select: select) == true {
                 bubble.hide()
@@ -270,7 +314,7 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
             return
         }
         if action == .edit { openEditor(text, incomplete: false); return }
-        guard hasContent else {
+        guard keep else {
             clear(cancelWorker: false)
             bubble.show(.init(phase: .info, title: "没有听清", text: "剪贴板未更改，请再试一次"),
                         dismissAfter: 2)
@@ -284,6 +328,32 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
         }
         clear(cancelWorker: false)
         copy(text)
+    }
+
+    private func deleteAtDestination(id: UUID) async {
+        let outcome: DeletionOutcome
+        if continuingDraft {
+            outcome = editor?.deleteBackward(at: draftPoint) ?? .unavailable
+        } else if let target = focus.destination, target.deletionTarget != .unavailable {
+            outcome = await target.deleteBackward()
+        } else {
+            outcome = .unavailable
+        }
+        guard token == id, !Task.isCancelled else { return }
+        let selection = deletionTarget == .selection
+        clear(cancelWorker: false, next: continuingDraft ? .editing : .idle)
+        switch outcome {
+        case .deleted:
+            bubble.show(.init(phase: .info, title: "已删除", text: selection ? "已删除选中文字" : "已删除前一个字"),
+                        dismissAfter: 1.1)
+        case .atStart:
+            bubble.show(.init(phase: .info, title: "未删除", text: "光标已在开头"), dismissAfter: 1.3)
+        case .unavailable:
+            bubble.show(.init(phase: .info, title: "未删除", text: "请确认输入框和光标位置"), dismissAfter: 1.8)
+        case .unverified:
+            bubble.show(.init(phase: .warning, title: "请核对输入框", text: "无法确认删除结果，未重复操作"),
+                        dismissAfter: 2.5)
+        }
     }
 
     private func openEditor(_ text: String, incomplete: Bool, unconfirmedWrite: Bool = false) {
@@ -348,14 +418,14 @@ typealias SourceFactory = @MainActor (Double, AudioStream.Continuation,
             bubble.show(.init(phase: .warning, title: "原稿已保留", text: error.localizedDescription), dismissAfter: 2.6)
             return
         }
-        if status == .finishing, action == .write, Transcript.meaningful(latest) || !marks.isEmpty || ending != nil {
-            let draft = latest
+        let draft = latest
+        if status == .finishing, action == .write, hasContent(draft) {
             clear(cancelWorker: true)
             offerRecovery(draft, title: "识别未完成", incomplete: true)
             return
         }
         if status == .finishing, action == .edit {
-            openEditor(latest, incomplete: true)
+            openEditor(draft, incomplete: true)
             return
         }
         clear(cancelWorker: true)

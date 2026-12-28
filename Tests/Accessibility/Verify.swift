@@ -77,6 +77,9 @@ import ApplicationServices
                 guard let captured = await simulatedChat.probe().destination, captured.isWeChat else {
                     throw Failure("expected compatible composer")
                 }
+                guard captured.deletionTarget == .unavailable, await captured.deleteBackward() == .unavailable,
+                      try send("value") == "前🙂后" else { throw Failure("no blind backspace in opaque window") }
+                print("PASS no delete in opaque composer")
                 guard await captured.insert("改动🙂") == .requestedInWeChat else { throw Failure("composer request failed") }
                 try await Task.sleep(for: .milliseconds(160))
                 guard try send("value") == "前改动🙂后" else { throw Failure("wrong composer insertion") }
@@ -144,17 +147,33 @@ import ApplicationServices
             if name == "caret" {
                 let beforeMove = try send("value")
                 guard case let .editable(same) = await reader.probe(), try send("move") == "ready",
-                      !(await same.isCurrent()), await same.insert("错误") == .unconfirmed,
+                      !(await same.isCurrent()), await same.deleteBackward() == .unavailable,
+                      await same.insert("错误") == .unconfirmed,
                       try send("value") == beforeMove else { throw Failure("stale caret") }
                 print("PASS changed caret rejected")
             }
             if name == "area" || name == "field" {
                 guard try send(name) == "ready" else { throw Failure("fixture reset") }
                 guard case let .editable(previous) = await reader.probe(), try send("field") == "ready",
-                      !(await previous.isCurrent()), await previous.insert("错误") == .unconfirmed,
+                      !(await previous.isCurrent()), await previous.deleteBackward() == .unavailable,
+                      await previous.insert("错误") == .unconfirmed,
                       try send("value") == "前🙂后" else { throw Failure("stale element") }
                 print("PASS changed field rejected")
             }
+        }
+        for name in ["field", "area", "search", "caret", "emojiCaret", "start", "webField", "webArea", "webRich"] {
+            guard let field = try await target(name).destination else { throw Failure("no selection for \(name)") }
+            let result = await field.deleteBackward()
+            let expected = name == "start" ? "前🙂后" : name == "caret" ? "🙂后" : "前后"
+            let value = try send("value")
+            guard result == (name == "start" ? .atStart : .deleted), value == expected
+            else { throw Failure("backspace in \(name) returned \(result), text=\(value)") }
+            print("PASS backspace", name, field.deletionTarget)
+        }
+        for name in ["field", "webArea"] {
+            guard let field = try await target(name).destination, await field.insert(" ") == .confirmed,
+                  try send("value") == "前 后" else { throw Failure("space in \(name)") }
+            print("PASS literal space", name)
         }
     }
 }

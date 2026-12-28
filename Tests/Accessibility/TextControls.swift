@@ -92,6 +92,8 @@ private final class OpaqueComposer: NSTextView {
                 true
                 """)
         } else {
+            web?.removeFromSuperview()
+            web = nil
             view?.removeFromSuperview()
             switch command {
             case "composer":
@@ -108,7 +110,7 @@ private final class OpaqueComposer: NSTextView {
                     (command == "search" ? NSSearchField(frame: rect) : NSTextField(frame: rect))
                 control.stringValue = sample
                 view = control
-            case "area", "readonly", "caret":
+            case "area", "readonly", "caret", "emojiCaret", "start":
                 let control = NSTextView(frame: rect)
                 control.string = sample
                 control.isEditable = command != "readonly"
@@ -119,7 +121,9 @@ private final class OpaqueComposer: NSTextView {
             window.contentView!.addSubview(view!)
             window.makeFirstResponder(view)
             if command != "button" {
-                (window.firstResponder as? NSTextView)?.setSelectedRange(.init(location: 1, length: command == "caret" ? 0 : 2))
+                let location = command == "start" ? 0 : command == "emojiCaret" ? 3 : 1
+                let length = ["caret", "emojiCaret", "start"].contains(command) ? 0 : 2
+                (window.firstResponder as? NSTextView)?.setSelectedRange(.init(location: location, length: length))
             }
         }
         try await Task.sleep(for: .milliseconds(80))

@@ -19,7 +19,8 @@ import Speech
         do {
             let engine = try await SpeechEngine.prepare(.mandarin)
             let samples = try await Fixture.load(URL(fileURLWithPath: CommandLine.arguments[3]), rate: engine.rate)
-            for mode in ["rich", "edit", "empty", "caret", "field", "readonly", "roleOnly", "password"] {
+            for mode in ["rich", "edit", "empty", "caret", "field", "space", "backspace", "deleteSelection",
+                         "readonly", "roleOnly", "password"] {
                 try await check(mode, engine: engine, samples: samples)
             }
         } catch {
@@ -71,8 +72,8 @@ import Speech
         let start = ContinuousClock.now
         session.begin(engine: engine, trigger: .middle, at: CGPoint(x: 420, y: 310))
         guard let targets = bubble.targets, bubble.testState?.writeAccess == .preparing,
-              bubble.testPanel.isVisible, bubble.testPalette.isVisible,
-              !bubble.testPanel.isKeyWindow, !bubble.testPalette.isKeyWindow else {
+              bubble.testPanel.isVisible, bubble.testPalette.isVisible, bubble.testEditPalette.isVisible,
+              !bubble.testPanel.isKeyWindow, !bubble.testPalette.isKeyWindow, !bubble.testEditPalette.isKeyWindow else {
             throw Failure("invalid initial window or focus state")
         }
         if ["readonly", "roleOnly", "password"].contains(mode) {
@@ -94,8 +95,16 @@ import Speech
                 throw Failure("focus lost while listening in \(mode)")
             }
         }
-        if mode != "empty" { source.send(samples) }
-        let rect = mode == "empty" ? targets.button(for: .question) : mode == "edit" ? targets.edit : targets.write
+        let deleting = mode == "backspace" || mode == "deleteSelection"
+        let rect: CGRect
+        switch mode {
+        case "empty": rect = targets.button(for: .question)
+        case "space": rect = targets.button(for: .space)
+        case "backspace", "deleteSelection": rect = targets.button(for: .deleteBackward)
+        default:
+            source.send(samples)
+            rect = mode == "edit" ? targets.edit : targets.write
+        }
         let point = CGPoint(x: rect.midX, y: rect.midY)
         session.drag(to: point)
         session.release(at: point)
@@ -109,10 +118,11 @@ import Speech
         }
         try await wait("completion stalled in \(mode)", for: 12) { session.status == .idle }
         guard foreground() == pid, child.isRunning, board.changeCount == changes,
-              let state = bubble.testState, state.phase == .written, !state.text.isEmpty else {
-            throw Failure("unconfirmed insertion, changed focus or clipboard in \(mode)")
+              let state = bubble.testState, !state.text.isEmpty,
+              (deleting ? state.title == "已删除" : state.phase == .written) else {
+            throw Failure("unconfirmed action, changed focus or clipboard in \(mode)")
         }
-        let text = mode == "empty" ? "？" : mode == "edit" ? revision : state.text
+        let text = deleting ? "" : mode == "space" ? " " : mode == "empty" ? "？" : mode == "edit" ? revision : state.text
         let expected = mode == "empty" ? text : "前" + text + (mode == "caret" ? "🙂后" : "后")
         // Only the test reads back content, and only from its own process.
         let app = AXUIElementCreateApplication(pid)
@@ -121,6 +131,6 @@ import Speech
               let element, CFGetTypeID(element) == AXUIElementGetTypeID(),
               AXUIElementCopyAttributeValue(element as! AXUIElement, kAXValueAttribute as CFString, &value) == .success,
               value as? String == expected else { throw Failure("unexpected contents in \(mode)") }
-        print("PASS cold focus, single insertion, unchanged clipboard", mode, elapsed)
+        print("PASS cold focus, single action, unchanged clipboard", mode, elapsed)
     }
 }

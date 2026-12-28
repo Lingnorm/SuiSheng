@@ -13,9 +13,9 @@ extension Suite {
                                       levels: LevelHistory(), feedback: ActionFeedback(), abovePointer: above)
                 let body = BubblePlacement.frame(for: .init(width: BubbleFace.width, height: face.height),
                                                  pointer: pointer, visible: screen, abovePointer: above)
-                let (rect, palette) = PalettePlacement.frames(body: body, maxHeight: BubbleFace.maxHeight,
-                                                             pointer: pointer, visible: screen, custom: nil)
-                let buttons = ActionTargets(frame: rect, palette: palette)
+                let (rect, left, palette) = PalettePlacement.frames(body: body, maxHeight: BubbleFace.maxHeight,
+                                                             pointer: pointer, visible: screen)
+                let buttons = ActionTargets(frame: rect, left: left, right: palette)
                 if let previous {
                     check(buttons.cancel == previous.cancel, "cancel target stays pinned")
                     check(buttons.edit == previous.edit, "edit target stays pinned")
@@ -31,12 +31,22 @@ extension Suite {
                 check(buttons.resolve(buttons.edit.center) == .edit, "edit center")
                 check(buttons.resolve(buttons.write.center) == .write, "write center")
                 check(palette.minX == rect.maxX + PalettePlacement.gap, "separate palette on the right")
+                check(left.maxX == rect.minX - PalettePlacement.gap && left.midY == palette.midY, "centered left bar")
+                check(left.width == palette.width && left.height < palette.height, "shared width, two rows on left")
+                let space = buttons.button(for: .space)
+                let backspace = buttons.button(for: .deleteBackward)
+                check(left.contains(space) && left.contains(backspace) && space.minY > backspace.maxY, "space above delete")
+                check(buttons.resolve(space.center) == .key(.space), "space hit region")
+                check(buttons.resolve(backspace.center) == .key(.deleteBackward), "backspace hit region")
+                check(buttons.resolve(.init(x: left.midX, y: backspace.maxY + 1)) == .copy, "space/delete gap is neutral")
+                check(buttons.resolve(.init(x: left.midX, y: left.maxY - 5)) == .copy, "grip never deletes")
+                if let previous { check(previous.left == left, "left bar pinned as text grows") }
                 var upperEdge = palette.maxY
                 for mark in PunctuationMark.allCases {
                     let box = buttons.button(for: mark)
                     check(palette.contains(box) && !rect.intersects(box), "mark in sibling panel")
                     check(box.maxY < upperEdge, "marks ordered without overlap")
-                    check(buttons.resolve(box.center) == .punctuate(mark), "mark center matches glyph")
+                    check(buttons.resolve(box.center) == .key(.mark(mark)), "mark center matches glyph")
                     if let previous { check(previous.button(for: mark) == box, "punctuation fixed while text grows") }
                     check(buttons.resolve(.init(x: box.midX, y: box.maxY + 1)) == .copy, "neutral punctuation gap")
                     upperEdge = box.minY
@@ -53,15 +63,15 @@ extension Suite {
             let size = CGSize(width: BubbleFace.width, height: BubbleFace.maxHeight)
             let body = BubblePlacement.frame(for: size, pointer: p, visible: screen)
             let layout = PalettePlacement.frames(body: body, maxHeight: size.height,
-                                                  pointer: p, visible: screen, custom: nil)
+                                                  pointer: p, visible: screen)
             let safe = screen.insetBy(dx: 10, dy: 10)
-            check(safe.contains(layout.body) && safe.contains(layout.palette), "both panels fit at screen edges")
-            check(layout.palette.minX == layout.body.maxX + PalettePlacement.gap, "right margin at screen edge")
-            check(!layout.palette.contains(p) && !layout.body.contains(p), "initial press never selects an action")
+            check(safe.contains(layout.body) && safe.contains(layout.right) && safe.contains(layout.left), "three panels fit at screen edges")
+            check(layout.right.minX == layout.body.maxX + PalettePlacement.gap, "right margin at screen edge")
+            check(!layout.right.contains(p) && !layout.left.contains(p) && !layout.body.contains(p), "initial press never selects an action")
             for invalid in [layout.body.origin, p, CGPoint(x: screen.maxX + 20, y: screen.midY)] {
                 let result = PalettePlacement.frames(body: body, maxHeight: size.height,
-                                                      pointer: p, visible: screen, custom: invalid)
-                check(result.palette == layout.palette, "ignore a conflicting or offscreen saved position")
+                                                      pointer: p, visible: screen, custom: [.left: invalid, .right: invalid])
+                check(result.right == layout.right && result.left == layout.left, "ignore a conflicting or offscreen saved position")
             }
         }
         detachedPalette()
@@ -72,11 +82,17 @@ extension Suite {
         let bubble = BubbleController()
         let panel = bubble.testPanel
         let palette = bubble.testPalette
+        let left = bubble.testEditPalette
         let anchor = screen.center
         let listening = BubbleState(phase: .recording, title: "听写", text: "今天", trigger: .middle)
         bubble.begin(at: anchor)
         bubble.show(listening)
-        check(panel !== palette && palette.parent == nil, "two independent windows")
+        check(panel !== palette && panel !== left && left !== palette && palette.parent == nil && left.parent == nil,
+              "three independent windows")
+        check(!left.canBecomeMain && !left.canBecomeKey && !left.ignoresMouseEvents &&
+              left.styleMask.contains(.nonactivatingPanel), "left bar accepts clicks without taking focus")
+        let initialLeft = left.frame
+        let oldDelete = bubble.targets!.button(for: .deleteBackward).center
         check(!palette.canBecomeMain && !palette.canBecomeKey && palette.styleMask.contains(.nonactivatingPanel),
               "the palette never takes the target's focus")
         check(!palette.ignoresMouseEvents && !panel.ignoresMouseEvents, "live buttons accept clicks")
@@ -90,17 +106,30 @@ extension Suite {
         check(bubble.action(at: oldHit) == .copy, "no stale drop target")
         for mark in PunctuationMark.allCases {
             let hit = bubble.targets!.button(for: mark).center
-            check(bubble.action(at: hit) == .punctuate(mark), "drop uses the moved window")
+            check(bubble.action(at: hit) == .key(.mark(mark)), "drop uses the moved window")
         }
+        let other = CGPoint(x: screen.maxX - 80, y: screen.minY + 35)
+        bubble.testMovePalette(.left, to: other, finished: false)
+        bubble.testMovePalette(.left, to: other)
+        check(palette.frame.origin == moved && left.frame.origin == other && panel.frame == mainFrame,
+              "each side detaches independently")
+        check(bubble.action(at: oldDelete) == .copy, "former position never deletes")
+        check(bubble.action(at: bubble.targets!.button(for: .deleteBackward).center) == .key(.deleteBackward),
+              "drag release follows detached left bar")
+        bubble.testMovePalette(.left, to: moved, finished: false)
+        bubble.testMovePalette(.left, to: moved)
+        check(left.frame.origin == other && palette.frame.origin == moved, "reject overlapping drop")
         var long = listening
         long.text = "今天\n明天\n后天\n星期五"
         bubble.show(long)
         check(palette.frame.origin == moved && panel.frame.minY == mainFrame.minY, "new text preserves the palette")
         bubble.show(.init(phase: .finishing, title: "整理中", text: long.text))
-        check(palette.ignoresMouseEvents && bubble.targets == nil, "palette inactive after release")
+        check(palette.ignoresMouseEvents && left.ignoresMouseEvents && bubble.targets == nil, "palette inactive after release")
         bubble.begin(at: anchor)
         bubble.show(listening)
-        check(palette.frame.origin == moved, "custom location is kept between holds")
+        check(palette.frame.origin == moved && left.frame.origin == other, "custom locations kept between holds")
+        bubble.testMovePalette(.left, to: nil)
+        check(left.frame == initialLeft && palette.frame.origin == moved, "double click left resets left alone")
         bubble.testMovePalette(to: nil)
         check(palette.frame == initial && panel.frame == mainFrame, "double click restores the default")
         bubble.hide()
@@ -116,11 +145,15 @@ extension Suite {
         bubble.testSelectMark(.question)
         bubble.testMovePalette(to: moved)
         check(bubble.testState?.text == "明天见？" && clicks.isEmpty, "preview does not dispatch a dictation action")
+        bubble.testSelectKey(.space)
+        check(bubble.testState?.text == "明天见？ " && !left.ignoresMouseEvents, "space in preview")
+        for _ in 0..<7 { bubble.testSelectKey(.deleteBackward) }
+        check(bubble.testState?.text == "" && clicks.isEmpty, "preview cannot delete even when empty")
         bubble.begin(at: anchor)
         bubble.show(listening)
         check(palette.frame.origin == moved && bubble.testState?.text == "今天", "only the layout leaves the preview")
         bubble.testSelectMark(.exclamation)
-        check(clicks == [.punctuate(.exclamation)], "live palette forwards its selection exactly once")
+        check(clicks == [.key(.mark(.exclamation))], "live palette forwards its selection exactly once")
         bubble.hide()
     }
 

@@ -16,27 +16,27 @@ private actor UnverifiedInput {
 extension Suite {
     static func manualMarks() {
         check(PunctuationMark.allCases.map(\.rawValue).joined() == "，。？！", "four manual marks in order")
-        var manual = ManualPunctuation()
+        var manual = ManualEdits()
         for phrase in ["逗号", "句号", "问号", "感叹号", "我想知道逗号和句号的区别", "6号", "向他问好"] {
             var speech = Transcript()
             speech.receive(phrase, final: true)
             check(manual.applying(to: speech.text) == phrase, "no spoken command conversion")
         }
         check(manual.isEmpty && manual.applying(to: "") == "", "empty holds stay empty")
-        manual.choose(.comma, after: "你好")
+        manual.choose(.mark(.comma), after: "你好")
         check(manual.applying(to: "你好。") == "你好，", "manual punctuation wins over automatic end")
         check(manual.applying(to: "你好，明天见。") == "你好，明天见。", "no duplicate after recognition update")
-        manual.choose(.question, after: "你好，明天见")
+        manual.choose(.mark(.question), after: "你好，明天见")
         check(manual.applying(to: "你好明天见。") == "你好，明天见？", "two punctuation anchors")
-        manual.choose(.exclamation, after: "你好明天见！")
+        manual.choose(.mark(.exclamation), after: "你好明天见！")
         check(manual.applying(to: "你好明天见") == "你好，明天见！", "same boundary corrects the mark")
         check(manual.applying(to: "你好明天") == "你好，明天！", "shortened final still has final mark")
-        manual = ManualPunctuation()
-        manual.choose(.period, after: "开发👩🏽‍💻")
+        manual = ManualEdits()
+        manual.choose(.mark(.period), after: "开发👩🏽‍💻")
         check(manual.applying(to: "开发👩🏽‍💻，继续") == "开发👩🏽‍💻。继续", "grapheme-safe placement")
-        check(ManualPunctuation.ending("下午 3:00 见。", with: .question) == "下午 3:00 见？",
+        check(ManualEdits.ending("下午 3:00 见。", with: .mark(.question)) == "下午 3:00 见？",
               "release changes only terminal punctuation")
-        check(ManualPunctuation.ending("得分 9.5", with: .exclamation) == "得分 9.5！", "preserve decimals")
+        check(ManualEdits.ending("得分 9.5", with: .mark(.exclamation)) == "得分 9.5！", "preserve decimals")
     }
 
     private static func punctuationWrites(engine: SpeechEngine, samples: [AnalyzerInput], expected: String) async throws {
@@ -68,7 +68,7 @@ extension Suite {
             try await begin()
             let box = bubble.targets!.button(for: mark)
             dictation.drag(to: box.center)
-            check(bubble.testHover == .punctuate(mark) && bubble.testHint == "松开加\(mark.name)并写入",
+            check(bubble.testHover == .key(.mark(mark)) && bubble.testHint == "松开加\(mark.name)并写入",
                   "hover describes a direct write")
             let prior = await target.writes
             check(prior == results && source.ends == 0, "hover alone changes nothing")
@@ -88,7 +88,7 @@ extension Suite {
         source.send(samples)
         dictation.release(at: bubble.targets!.button(for: .question).center)
         try await wait("release mark applied after speech finalization") { dictation.status == .idle }
-        results.append(ManualPunctuation.ending(expected, with: .question))
+        results.append(ManualEdits.ending(expected, with: .mark(.question)))
         let final = await target.writes
         check(final == results && bubble.testState?.text == results.last,
               "the final release position wins even before the first partial")
@@ -100,13 +100,13 @@ extension Suite {
             dictation.drag(to: drop)
             await target.change(access)
             try await wait("target unavailable during hold") { bubble.testState?.writeAccess == access }
-            check(bubble.testHint.contains("松开暂存") && bubble.action(at: drop) == .punctuate(.exclamation),
+            check(bubble.testHint.contains("松开暂存") && bubble.action(at: drop) == .key(.mark(.exclamation)),
                   "unavailable release cannot become a copy")
             if access == .noTarget { source.send(samples) }
             dictation.release(at: drop)
             await target.change(.available)
             try await wait("unavailable punctuation release stops listening") { dictation.canRecover }
-            let retained = access == .noTarget ? ManualPunctuation.ending(expected, with: .exclamation) : "！"
+            let retained = access == .noTarget ? ManualEdits.ending(expected, with: .mark(.exclamation)) : "！"
             check(bubble.reviewText == retained && bubble.testState?.title == access.unavailableReason,
                   "keep the marked result without binding a new field")
             checkClipboard()
@@ -117,7 +117,7 @@ extension Suite {
         dictation.release(at: bubble.targets!.button(for: .comma).center)
         await target.change(.available)
         try await wait("old selection invalidated during finalization") { dictation.canRecover }
-        check(bubble.reviewText == ManualPunctuation.ending(expected, with: .comma) &&
+        check(bubble.reviewText == ManualEdits.ending(expected, with: .mark(.comma)) &&
               bubble.testState?.title == "未能写入", "moved selection preserves the text for recovery")
         let unchanged = await target.writes
         check(unchanged == results, "no stale write or retry in a different field")
@@ -169,7 +169,7 @@ extension Suite {
         check(editor.testField.string == "原！文" && board.changeCount == before, "insert only at draft caret")
         editor.cancel()
         begin()
-        bubble.onAction(.punctuate(.comma))
+        bubble.onAction(.key(.mark(.comma)))
         dictation.cancel()
         check(board.changeCount == before, "cancel discards a pending symbol")
         begin()
@@ -177,7 +177,7 @@ extension Suite {
         source.send(samples)
         dictation.release(at: bubble.targets!.button(for: .question).center)
         try await wait("unverified write opens a passive review") { dictation.canRecover }
-        let submitted = ManualPunctuation.ending(expected, with: .question)
+        let submitted = ManualEdits.ending(expected, with: .mark(.question))
         check(!editor.isEditing && bubble.testState?.title == "请核对输入框" && bubble.reviewText == submitted,
               "no automatic editor or leaked punctuation")
         let attempts = await target.attempts
@@ -205,7 +205,7 @@ extension Suite {
         for recover in ["copy", "next", "lock"] {
             begin()
             try await wait("one more unverified input") { bubble.testState?.writeAccess == .available }
-            bubble.onAction(.punctuate(.question))
+            bubble.onAction(.key(.mark(.question)))
             bubble.onAction(.write)
             try await wait("manual mark is recoverable") { dictation.canRecover }
             if recover == "copy" {

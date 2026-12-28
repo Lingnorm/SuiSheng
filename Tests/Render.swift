@@ -64,6 +64,13 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(80))
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("mark.png"))
         try save(panel.testPalette.contentView!, directory.appendingPathComponent("palette.png"))
+        for (key, appearance, file) in [(PaletteKey.space, NSAppearance.Name.aqua, "space.png"),
+                                        (.deleteBackward, .darkAqua, "delete-dark.png")] {
+            panel.testEditPalette.appearance = NSAppearance(named: appearance)
+            panel.hover(at: panel.targets!.button(for: key).center)
+            try await Task.sleep(for: .milliseconds(100))
+            try save(panel.testEditPalette.contentView!, directory.appendingPathComponent(file))
+        }
         panel.show(.init(phase: .writeReview, title: "请核对输入框", text: "请把明天下午的会议改到星期五。"))
         try await Task.sleep(for: .milliseconds(80))
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("recovery.png"))

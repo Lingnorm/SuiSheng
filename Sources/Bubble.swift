@@ -75,6 +75,7 @@ private struct Meter: View {
 @MainActor final class ActionFeedback: ObservableObject {
     @Published var highlighted = ReleaseAction.copy
     @Published var overDisabledWrite = false
+    @Published var trackPaletteHover = false
     var clicked: (ReleaseAction) -> Void = { _ in }
 
     func highlight(_ action: ReleaseAction, blocked: Bool = false) {
@@ -134,6 +135,7 @@ private struct ActionBar: View {
 /// The grip handles only left-button drags on its own small region. Middle
 /// drags anywhere in the palette still belong to the dictation gesture.
 private struct PaletteGrip: NSViewRepresentable {
+    let side: PaletteSide
     let move: (CGPoint?, Bool) -> Void
 
     final class Handle: NSView {
@@ -171,17 +173,17 @@ private struct PaletteGrip: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Handle {
         let handle = Handle()
-        handle.toolTip = "拖动标点栏，双击回到听写窗右侧"
+        handle.toolTip = "拖动\(side.name)，双击归位"
         handle.move = move
         return handle
     }
     func updateNSView(_ view: Handle, context: Context) { view.move = move }
 }
 
-private struct PunctuationBar: View {
+private struct SidePalette: View {
+    let side: PaletteSide
     @ObservedObject var feedback: ActionFeedback
-    let trackHover: Bool
-    let select: (PunctuationMark) -> Void
+    let select: (PaletteKey) -> Void
     let move: (CGPoint?, Bool) -> Void
 
     var body: some View {
@@ -189,41 +191,52 @@ private struct PunctuationBar: View {
             Capsule().fill(.secondary.opacity(0.55))
                 .frame(width: 16, height: 3)
                 .frame(width: PalettePlacement.width, height: PalettePlacement.handle)
-                .overlay(PaletteGrip(move: move))
-            VStack(spacing: PalettePlacement.markGap) {
-                ForEach(PunctuationMark.allCases, id: \.rawValue) { button($0) }
+                .overlay(PaletteGrip(side: side, move: move))
+            VStack(spacing: PalettePlacement.buttonGap) {
+                ForEach(side.keys, id: \.self) { button($0) }
             }
             Spacer().frame(height: PalettePlacement.bottom)
         }
-        .frame(width: PalettePlacement.width, height: PalettePlacement.height)
+        .frame(width: PalettePlacement.width, height: PalettePlacement.size(for: side).height)
         .floatingGlass(radius: PalettePlacement.width / 2)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("标点栏")
+        .accessibilityLabel(side.name)
     }
 
-    private func button(_ mark: PunctuationMark) -> some View {
-        let action = ReleaseAction.punctuate(mark)
-        let hot = feedback.highlighted == action
-        return Button {
-            select(mark)
-        } label: {
+    @ViewBuilder private func glyph(_ key: PaletteKey) -> some View {
+        switch key {
+        case .space, .deleteBackward:
+            Image(systemName: key == .space ? "space" : "delete.left")
+                .font(.system(size: 16, weight: .medium))
+        case .mark(let mark):
             Text(verbatim: mark.rawValue)
                 .font(.system(size: 19, weight: .semibold))
                 .offset(x: mark == .period || mark == .comma ? 1 : 0,
                         y: mark == .period || mark == .comma ? -6 : 0)
+        }
+    }
+
+    private func button(_ key: PaletteKey) -> some View {
+        let action = ReleaseAction.key(key)
+        let hot = feedback.highlighted == action
+        let tint = key == .deleteBackward ? Color.red : Color.jade
+        return Button {
+            select(key)
+        } label: {
+            glyph(key)
                 .foregroundStyle(hot ? Color.white : Color.primary)
-                .frame(width: PalettePlacement.markWidth, height: PalettePlacement.markHeight)
-                .background(hot ? Color.jade : Color.clear, in: Capsule())
+                .frame(width: PalettePlacement.buttonWidth, height: PalettePlacement.buttonHeight)
+                .background(hot ? tint : Color.clear, in: Capsule())
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { inside in
-            guard trackHover else { return }
+            guard feedback.trackPaletteHover else { return }
             if inside { feedback.highlight(action) }
             else if feedback.highlighted == action { feedback.highlight(.copy) }
         }
-        .accessibilityLabel(mark.name)
-        .help("点击添加\(mark.name)")
+        .accessibilityLabel(key.name)
+        .help(key == .deleteBackward ? "退格删除" : "点击添加\(key.name)")
     }
 }
 
@@ -250,8 +263,19 @@ struct BubbleFace: View {
         self.abovePointer = abovePointer
         self.state = state
         self.levels = levels
-        let text = state.text.isEmpty ? "请开始说话…" : state.text
-        lines = Self.wrap(text)
+        let text = state.text.isEmpty ? (state.phase == .example ? "预览文字已清空" : "请开始说话…") : state.text
+        lines = Self.wrap(Self.showSpaces(text))
+    }
+
+    // A space at either edge would disappear when the preview wraps. Keep
+    // the indicator out of the actual transcript, draft and pasteboard.
+    static func showSpaces(_ input: String) -> String {
+        guard input.first == " " || input.last == " " else { return input }
+        let leading = input.prefix { $0 == " " }.count
+        let rest = input.dropFirst(leading)
+        let trailing = rest.reversed().prefix { $0 == " " }.count
+        return String(repeating: "␣", count: leading) + rest.dropLast(trailing) +
+            String(repeating: "␣", count: trailing)
     }
 
     // Show the most recent lines. Multi-line SwiftUI truncation can hide the
@@ -305,16 +329,29 @@ struct BubbleFace: View {
             if state.writeAccess == .preparing { return "等待输入框 · 松开复制" }
             return "当前没有可写输入框"
         }
+        if let trigger = state.trigger, feedback.highlighted == .key(.deleteBackward),
+           state.clickedKey != .deleteBackward {
+            if state.phase == .preparing || state.text.isEmpty { return state.deletion.hint(for: trigger) }
+            if trigger == .menu { return "点击删除本段末字" }
+            if state.text.dropFirst().isEmpty { return "松开清空本段" }
+        }
         guard state.trigger == .middle else { return state.hint }
         switch feedback.highlighted {
         case .copy: return state.hint
         case .cancel: return "松开取消"
         case .edit: return "松开编辑"
         case .write: return state.writeAccess == .available ? "松开写入" : state.hint
-        case .punctuate(let mark):
-            if state.inDraft { return "松开加\(mark.name)并插入" }
+        case .key(let key):
+            if state.clickedKey == key {
+                if state.text.isEmpty { return "松开结束本段" }
+                if state.inDraft { return "松开插入" }
+                if let reason = state.writeAccess.unavailableReason { return "\(reason) · 松开暂存" }
+                return "松开写入"
+            }
+            let verb = key == .deleteBackward ? "退格" : "加\(key.name)"
+            if state.inDraft { return "松开\(verb)并插入" }
             if let reason = state.writeAccess.unavailableReason { return "\(reason) · 松开暂存" }
-            return "松开加\(mark.name)并写入"
+            return "松开\(verb)并写入"
         }
     }
 
@@ -346,7 +383,7 @@ struct BubbleFace: View {
                 } else if !hint.isEmpty {
                     Text(hint)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(feedback.highlighted == .key(.deleteBackward) ? Color.primary : Color.secondary)
                 }
             }
             .foregroundStyle(.primary)
@@ -394,12 +431,13 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
     private let levels = LevelHistory()
     private let feedback = ActionFeedback()
     private let panel: NSPanel
-    private let palette: NSPanel
+    private let left = makePanel(size: PalettePlacement.size(for: .left), title: "随声编辑栏")
+    private let right = makePanel(size: PalettePlacement.size(for: .right), title: "随声标点栏")
     private let host: NSHostingView<BubbleFace>
-    private let paletteHost: NSHostingView<PunctuationBar>
-    private var customOrigin: CGPoint?
-    private var movingPalette = false
-    private var exampleMark: PunctuationMark?
+    private var customOrigins: [PaletteSide: CGPoint] = [:]
+    private var movingPalette: PaletteSide?
+    private var exampleKeys: [PaletteKey] = []
+    private var exampleText = ""
     private(set) var anchor = CGPoint.zero
     private(set) var abovePointer = true
     var onAction: (ReleaseAction) -> Void {
@@ -409,7 +447,7 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
 
     var targets: ActionTargets? {
         guard last?.phase.offersActions == true else { return nil }
-        return ActionTargets(frame: panel.frame, palette: palette.frame)
+        return ActionTargets(frame: panel.frame, left: left.frame, right: right.frame)
     }
 
     var reviewText: String? { last?.phase.offersRecovery == true ? last?.text : nil }
@@ -445,16 +483,20 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
 
     init() {
         panel = Self.makePanel(size: .init(width: BubbleFace.width, height: 78), title: "随声听写")
-        palette = Self.makePanel(size: PalettePlacement.size, title: "随声标点栏")
         host = BubbleHost(rootView: BubbleFace(state: .init(phase: .info, title: "", text: ""), levels: levels, feedback: feedback))
-        paletteHost = BubbleHost(rootView: PunctuationBar(feedback: feedback, trackHover: false,
-                                                        select: { _ in }, move: { _, _ in }))
         host.sizingOptions = []
-        paletteHost.sizingOptions = []
         panel.contentView = host
-        palette.contentView = paletteHost
         GlassSurface.configure(panel, radius: GlassSurface.bubbleRadius)
-        GlassSurface.configure(palette, radius: PalettePlacement.width / 2)
+        for side in PaletteSide.allCases {
+            let palette = side == .left ? left : right
+            let bar = SidePalette(side: side, feedback: feedback,
+                select: { [weak self] key in self?.selectKey(key) },
+                move: { [weak self] point, finished in self?.movePalette(side, to: point, finished: finished) })
+            let content = BubbleHost(rootView: bar)
+            content.sizingOptions = []
+            palette.contentView = content
+            GlassSurface.configure(palette, radius: PalettePlacement.width / 2)
+        }
     }
 
     private var visibleFrame: CGRect {
@@ -462,34 +504,43 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
         return screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1100, height: 700)
     }
 
-    // The preview is safe to try before granting any permissions. Its marks
-    // never enter a live dictation or the clipboard.
+    // The preview stays local, including a press of Delete on an empty sample.
     func showExample(_ text: String) {
-        let sample = exampleMark.map { ManualPunctuation.ending(text, with: $0) } ?? text
-        show(.init(phase: .example, title: "浮窗预览", text: sample, hint: "点击标点试试 · 未录音"),
-             dismissAfter: 6)
+        exampleText = text
+        let sample = exampleKeys.reduce(text) { ManualEdits.ending($0, with: $1) }
+        show(.init(phase: .example, title: "浮窗预览", text: sample, hint: "试试两侧按钮 · 未录音"),
+             dismissAfter: movingPalette == nil ? 6 : 30)
     }
 
-    private func selectMark(_ mark: PunctuationMark) {
+    private func selectKey(_ key: PaletteKey) {
         guard let last, last.phase.offersActions else { return }
         if last.phase == .example {
-            exampleMark = mark
-            showExample(last.text)
+            guard key != .deleteBackward || !last.text.isEmpty else { return }
+            exampleKeys.append(key)
+            showExample(exampleText)
         } else if last.clickable {
-            feedback.clicked(.punctuate(mark))
+            feedback.clicked(.key(key))
         }
     }
 
-    private func movePalette(to origin: CGPoint?, finished: Bool) {
+    private func movePalette(_ side: PaletteSide, to origin: CGPoint?, finished: Bool) {
         guard let last, last.phase.offersActions else { return }
-        let starting = !movingPalette && !finished
-        movingPalette = !finished
+        let starting = movingPalette == nil && !finished
+        movingPalette = finished ? nil : side
         if last.phase == .example && (starting || finished) { show(last, dismissAfter: finished ? 6 : 30) }
         if finished {
-            customOrigin = origin
+            let other = side == .left ? right : left
+            if let origin, PalettePlacement.clamped(origin, for: side, visible: visibleFrame)
+                .intersects(other.frame.insetBy(dx: -6, dy: -6)) {
+                // Refuse the overlap without displacing the stationary bar.
+                position(size: panel.frame.size, withPalette: true)
+                return
+            }
+            customOrigins[side] = origin
             position(size: panel.frame.size, withPalette: true)
         } else if let origin {
-            let position = PalettePlacement.clamped(origin, visible: visibleFrame).origin
+            let palette = side == .left ? left : right
+            let position = PalettePlacement.clamped(origin, for: side, visible: visibleFrame).origin
             if palette.frame.origin != position { palette.setFrameOrigin(position) }
         }
     }
@@ -499,11 +550,10 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
         var body = BubblePlacement.frame(for: size, pointer: anchor, visible: visible, abovePointer: abovePointer)
         if withPalette {
             let layout = PalettePlacement.frames(body: body, maxHeight: BubbleFace.maxHeight,
-                                                  pointer: anchor, visible: visible, custom: customOrigin)
+                                                  pointer: anchor, visible: visible, custom: customOrigins)
             body = layout.body
-            if !movingPalette, palette.frame != layout.palette {
-                palette.setFrame(layout.palette, display: true)
-            }
+            if movingPalette != .left, left.frame != layout.left { left.setFrame(layout.left, display: true) }
+            if movingPalette != .right, right.frame != layout.right { right.setFrame(layout.right, display: true) }
         }
         if panel.frame != body { panel.setFrame(body, display: true) }
     }
@@ -511,8 +561,9 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
     func begin(at point: CGPoint) {
         dismissal?.cancel()
         anchor = point
-        movingPalette = false
-        exampleMark = nil
+        movingPalette = nil
+        exampleKeys.removeAll()
+        exampleText = ""
         // Reserve space on one side for the entire hold. Growth goes away
         // from the pointer, keeping all three drop targets stationary.
         let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
@@ -531,8 +582,9 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
             panel.ignoresMouseEvents = !state.clickable
             if !state.phase.offersActions {
                 feedback.highlight(.copy)
-                movingPalette = false
-                palette.orderOut(nil)
+                movingPalette = nil
+                left.orderOut(nil)
+                right.orderOut(nil)
             } else if feedback.highlighted == .write || feedback.overDisabledWrite {
                 // The pointer can be stationary while a web editor finishes loading.
                 let ready = state.writeAccess == .available
@@ -540,22 +592,18 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
             }
             host.rootView = face
             let example = state.phase == .example
-            palette.ignoresMouseEvents = !state.phase.offersActions || !(state.clickable || example)
-            if state.phase.offersActions, last?.phase.offersActions != true || last?.trigger != state.trigger ||
-                (last?.phase == .example) != example {
-                paletteHost.rootView = PunctuationBar(
-                    feedback: feedback, trackHover: example || state.trigger == .menu,
-                    select: { [weak self] mark in self?.selectMark(mark) },
-                    move: { [weak self] point, finished in self?.movePalette(to: point, finished: finished) })
-            }
+            let trackHover = example || state.trigger == .menu
+            if feedback.trackPaletteHover != trackHover { feedback.trackPaletteHover = trackHover }
+            for bar in [left, right] { bar.ignoresMouseEvents = !state.phase.offersActions || !(state.clickable || example) }
             position(size: CGSize(width: BubbleFace.width, height: face.height), withPalette: state.phase.offersActions)
             last = state
         }
-        panel.alphaValue = 1
-        palette.alphaValue = 1
+        setAlpha(1)
         #if !TESTING
         if !panel.isVisible { panel.orderFrontRegardless() }
-        if state.phase.offersActions && !palette.isVisible { palette.orderFrontRegardless() }
+        if state.phase.offersActions {
+            for bar in [left, right] where !bar.isVisible { bar.orderFrontRegardless() }
+        }
         #endif
         if let seconds {
             dismissal = Task { [weak self] in
@@ -564,8 +612,7 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
                     if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                         for step in 1...9 {
                             try await Task.sleep(for: .milliseconds(16))
-                            self?.panel.alphaValue = 1 - CGFloat(step) / 9
-                            self?.palette.alphaValue = 1 - CGFloat(step) / 9
+                            self?.setAlpha(1 - CGFloat(step) / 9)
                         }
                     }
                     try Task.checkCancellation()
@@ -575,25 +622,35 @@ private final class BubbleHost<Face: View>: NSHostingView<Face> {
         }
     }
 
+    private func setAlpha(_ value: CGFloat) {
+        for window in [panel, left, right] { window.alphaValue = value }
+    }
+
     func hide() {
         dismissal?.cancel()
         dismissal = nil
-        panel.orderOut(nil)
-        palette.orderOut(nil)
-        panel.ignoresMouseEvents = true
-        palette.ignoresMouseEvents = true
-        panel.alphaValue = 1
-        palette.alphaValue = 1
-        movingPalette = false
+        for window in [panel, left, right] {
+            window.orderOut(nil)
+            window.ignoresMouseEvents = true
+            window.alphaValue = 1
+        }
+        movingPalette = nil
         last = nil
         host.rootView = BubbleFace(state: .init(phase: .info, title: "", text: ""), levels: levels, feedback: feedback)
     }
 
     #if TESTING || FOCUS_TEST
     var testPanel: NSPanel { panel }
-    var testPalette: NSPanel { palette }
-    func testSelectMark(_ mark: PunctuationMark) { paletteHost.rootView.select(mark) }
-    func testMovePalette(to point: CGPoint?, finished: Bool = true) { movePalette(to: point, finished: finished) }
+    var testPalette: NSPanel { right }
+    var testEditPalette: NSPanel { left }
+    func testSelectMark(_ mark: PunctuationMark) { testSelectKey(.mark(mark)) }
+    func testSelectKey(_ key: PaletteKey) {
+        let bar = key.side == .left ? left : right
+        (bar.contentView as! NSHostingView<SidePalette>).rootView.select(key)
+    }
+    func testMovePalette(_ side: PaletteSide = .right, to point: CGPoint?, finished: Bool = true) {
+        movePalette(side, to: point, finished: finished)
+    }
     var testState: BubbleState? { last }
     var testHint: String { host.rootView.hint }
     var testHover: ReleaseAction { feedback.highlighted }

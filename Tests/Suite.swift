@@ -87,6 +87,7 @@ import Darwin
         let bubble = BubbleController()
         check(!bubble.testPanel.canBecomeKey && !bubble.testPanel.canBecomeMain, "does not steal focus")
         checkGlass(bubble.testPanel, radius: 24)
+        checkGlass(bubble.testEditPalette, radius: PalettePlacement.width / 2)
         checkGlass(bubble.testPalette, radius: PalettePlacement.width / 2)
         check(bubble.testPanel.ignoresMouseEvents, "does not eat mouse events")
         check(bubble.testPanel.collectionBehavior.contains(.fullScreenAuxiliary), "full screen spaces")
@@ -229,6 +230,7 @@ import Darwin
         try await dragIntegration(engine: engine, samples: samples, expected: spoken)
         try await writingIntegration(engine: engine, samples: samples, expected: spoken)
         try await punctuationIntegration(engine: engine, samples: samples, expected: spoken)
+        try await editingIntegration(engine: engine, samples: samples, expected: spoken)
         mouse.stop()
         bubble.hide()
     }
@@ -240,6 +242,7 @@ import Darwin
         gestures()
         layoutAndText()
         manualMarks()
+        editingKeys()
         targets()
         try await editorChecks()
         print("Static checks", passed)

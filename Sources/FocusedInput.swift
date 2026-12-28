@@ -15,6 +15,8 @@ struct WriteDestination: Sendable {
     // Only for the button state while our editor temporarily owns keyboard
     // focus. Never used to authorize an insertion.
     var checkWhileEditing: (@Sendable () async -> Bool)?
+    var deletionTarget: DeletionTarget = .unavailable
+    var deleteBackward: @Sendable () async -> DeletionOutcome = { .unavailable }
 }
 
 enum InputFocus: Sendable {
@@ -45,6 +47,7 @@ actor FocusedInput {
     private let trusted: @Sendable () -> Bool
     private let isWeChat: @Sendable (pid_t) -> Bool
     private var lastRequest: (pid: pid_t, time: ContinuousClock.Instant, accepted: Bool)?
+    private var lastSpace: (pid: pid_t, time: ContinuousClock.Instant)?
 
     init(frontmost: @escaping @Sendable () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
          trusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() },
@@ -92,11 +95,16 @@ actor FocusedInput {
             target = focused(in: pid) { _ in hidden = true }
         }
         guard let target else { return hidden && preparing ? .preparing : .noTarget }
-        if lastRequest?.pid == target.pid { lastRequest?.accepted = false }
+        // A live caret proves this app's accessibility tree is ready. Keep
+        // the cooldown current so moving onto a disabled control during a
+        // long session cannot start another activation request.
+        if lastRequest?.pid == target.pid { lastRequest = (target.pid, .now, false) }
         return .editable(WriteDestination(isWeChat: target.isWeChat,
             isCurrent: { [self] in await isCurrent(target) },
             insert: { [self] text in await insert(text, into: target) },
-            checkWhileEditing: { [self] in await isCurrent(target, editorHasFocus: true) }))
+            checkWhileEditing: { [self] in await isCurrent(target, editorHasFocus: true) },
+            deletionTarget: DeletionTarget(range: target.range),
+            deleteBackward: { [self] in await deleteBackward(in: target) }))
     }
 
     private func isCurrent(_ target: Target, editorHasFocus: Bool = false) -> Bool {
@@ -237,14 +245,53 @@ actor FocusedInput {
         return NSRange(location: range.location, length: range.length)
     }
 
+    private func deleteBackward(in current: Target) async -> DeletionOutcome {
+        // Never send a blind Backspace to an opaque window. Let the target
+        // editor handle its own selection and composed characters.
+        guard let range = current.range, isCurrent(current) else { return .unavailable }
+        guard range.length > 0 || range.location > 0 else { return .atStart }
+        guard let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Delete), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Delete), keyDown: false),
+              !Task.isCancelled, trusted(), !IsSecureEventInputEnabled(), frontmost() == current.pid
+        else { return .unavailable }
+        down.flags = []
+        up.flags = []
+        down.postToPid(current.pid)
+        up.postToPid(current.pid)
+        let confirmed = await observe(current) { after in
+            guard let caret = after.range, caret.length == 0 else { return false }
+            if let old = current.chromiumLength, let new = after.chromiumLength {
+                guard new < old else { return false }
+                // CodeMirror may keep the same offset when the first letter
+                // disappears. Require a one-unit shrink on the same node.
+                if range.length == 0, caret == range, old - new == 1 { return true }
+            }
+            return range.length > 0 ? caret.location == range.location : caret.location < range.location
+        }
+        return confirmed ? .deleted : .unverified
+    }
+
     private func insert(_ text: String, into current: Target) async -> WriteOutcome {
+        // macOS can turn two rapid space events into a period, even across
+        // different fields in the same app. Revalidate after any delay.
+        if current.useUnicode, text == " ", let lastSpace, lastSpace.pid == current.pid {
+            let deadline = lastSpace.time.advanced(by: .milliseconds(650))
+            if .now < deadline {
+                let handoff = current.isWeChat ? WeChatInput.Handoff() : nil
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return .unconfirmed }
+                guard handoff?.unchanged != false else { return .unconfirmed }
+            }
+        }
         guard !text.isEmpty, isCurrent(current) else { return .unconfirmed }
         if current.useUnicode {
             // Some web controls acknowledge AXSelectedText but ignore the
             // replacement. Send one literal Unicode string to this PID only.
+            let code = text == " " ? CGKeyCode(kVK_Space) : 0
             guard let source = CGEventSource(stateID: .privateState),
-                  let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return .unconfirmed }
+                  let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else { return .unconfirmed }
             let units = Array(text.utf16)
             for event in [down, up] {
                 event.flags = []
@@ -253,6 +300,7 @@ actor FocusedInput {
             guard !Task.isCancelled, !IsSecureEventInputEnabled(), current.pid == frontmost() else { return .unconfirmed }
             down.postToPid(current.pid)
             up.postToPid(current.pid)
+            lastSpace = text == " " ? (current.pid, .now) : nil
             if current.isWeChat { return .requestedInWeChat }
         } else {
             let response = AXUIElementSetAttributeValue(current.element, kAXSelectedTextAttribute as CFString,
@@ -266,15 +314,8 @@ actor FocusedInput {
         let end = range.location.addingReportingOverflow(count)
         guard !end.overflow else { return .sentUnverified }
         let breaks = current.chromiumLength == nil ? 0 : text.utf16.count(where: { $0 == 10 })
-        // A web composer may briefly hide its selection or update it in the
-        // next render. Retry only the observation, never the input event.
-        for delay in [0, 30, 65, 120, 160, 220] {
-            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-            guard !Task.isCancelled, trusted(), !IsSecureEventInputEnabled(), frontmost() == current.pid
-            else { return .sentUnverified }
-            guard let after = focused(in: current.pid) else { continue }
-            guard current.matches(after) else { return .sentUnverified }
-            if after.range == NSRange(location: end.partialValue, length: 0) { return .confirmed }
+        let confirmed = await observe(current) { after in
+            if after.range == NSRange(location: end.partialValue, length: 0) { return true }
             // Chromium contenteditable can count block breaks in the total
             // length but omit them from the caret offset. Require both
             // measurements to agree before accepting that alternate offset.
@@ -282,8 +323,23 @@ actor FocusedInput {
                after.range == NSRange(location: end.partialValue - breaks, length: 0),
                let oldLength = current.chromiumLength, let newLength = after.chromiumLength,
                oldLength >= range.length, newLength >= count,
-               newLength - count == oldLength - range.length { return .confirmed }
+               newLength - count == oldLength - range.length { return true }
+            return false
         }
-        return .sentUnverified
+        return confirmed ? .confirmed : .sentUnverified
+    }
+
+    // A web composer may briefly hide its selection or update it in the
+    // next render. Retry only the observation, never the input event.
+    private func observe(_ current: Target, matches: (Target) -> Bool) async -> Bool {
+        for delay in [0, 30, 65, 120, 160, 220] {
+            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            guard !Task.isCancelled, trusted(), !IsSecureEventInputEnabled(), frontmost() == current.pid
+            else { return false }
+            guard let after = focused(in: current.pid) else { continue }
+            guard current.matches(after) else { return false }
+            if matches(after) { return true }
+        }
+        return false
     }
 }
