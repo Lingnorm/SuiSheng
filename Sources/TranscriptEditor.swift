@@ -41,9 +41,21 @@ private final class EditorPanel: NSPanel {
     override func performClose(_ sender: Any?) { onCancel() }
 }
 
+/// Starting or clearing a composition can bypass textDidChange. Selection
+/// notifications can arrive before AppKit finishes clearing the marked range.
+private final class DraftTextView: NSTextView {
+    var onCompositionChange: () -> Void = {}
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let wasComposing = hasMarkedText()
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        if wasComposing != hasMarkedText() { onCompositionChange() }
+    }
+}
+
 @MainActor final class TranscriptEditor: NSObject, NSWindowDelegate, NSTextViewDelegate {
     private let panel: EditorPanel
-    private let field = NSTextView()
+    private let field = DraftTextView()
     private let confirm = NSButton(title: "复制", target: nil, action: nil)
     private let writeButton = NSButton(title: "写入", target: nil, action: nil)
     private let discard = NSButton(title: "取消", target: nil, action: nil)
@@ -113,9 +125,11 @@ private final class EditorPanel: NSPanel {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.hasHorizontalScroller = false
-        scroll.borderType = .noBorder
+        scroll.borderType = .lineBorder
         scroll.drawsBackground = true
-        scroll.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.63)
+        // Keep the system color dynamic. Applying alpha here would freeze
+        // the appearance from the first time this reusable panel opened.
+        scroll.backgroundColor = .textBackgroundColor
         scroll.wantsLayer = true
         scroll.layer?.cornerRadius = 16
         scroll.layer?.masksToBounds = true
@@ -142,6 +156,7 @@ private final class EditorPanel: NSPanel {
         field.textColor = .textColor
         field.drawsBackground = false
         field.delegate = self
+        field.onCompositionChange = { [weak self] in self?.updateButtons() }
         field.setAccessibilityLabel("听写文字")
         scroll.documentView = field
         root.addSubview(scroll)
@@ -286,9 +301,11 @@ private final class EditorPanel: NSPanel {
     }
 
     private func updateButtons() {
+        let composing = field.hasMarkedText()
+        let ready = !dictating && !writing && !composing
         let empty = field.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        confirm.isEnabled = !dictating && !writing && (!empty || pending != nil)
-        writeButton.isEnabled = canWriteBack && !dictating && !writing && !empty && pending == nil && !field.hasMarkedText()
+        confirm.isEnabled = ready && (!empty || pending != nil)
+        writeButton.isEnabled = ready && canWriteBack && !empty && pending == nil
         confirm.tintProminence = writeButton.isEnabled ? .none : .primary
         writeButton.tintProminence = writeButton.isEnabled ? .primary : .none
         writeButton.bezelColor = writeButton.isEnabled ? NSColor(red: 0.028, green: 0.49, blue: 0.405, alpha: 1) : nil
@@ -308,6 +325,8 @@ private final class EditorPanel: NSPanel {
         discard.toolTip = dictating || pending != nil ? "只取消本段听写（Esc）" : "放弃本次编辑（Esc）"
         if dictating {
             note.stringValue = "正在续写 · Esc 取消本段"
+        } else if composing {
+            note.stringValue = "请先确认输入法候选字"
         } else if pending != nil {
             note.stringValue = "点选插入位置，再点「插入」"
         } else if unconfirmedWrite {

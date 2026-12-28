@@ -77,10 +77,16 @@ import SwiftUI
         try save(panel.testPanel.contentView!, directory.appendingPathComponent("edit.png"))
         panel.hide()
         let editor = TranscriptEditor()
-        editor.testWindow.appearance = NSAppearance(named: .aqua)
+        // cacheDisplay omits glass button faces and can draw their labels
+        // black on dark backgrounds. Use opaque buttons for layout previews.
+        for case let button as NSButton in editor.testContent.subviews { button.bezelStyle = .push }
         editor.present("请帮我把明天下午的会议改到星期五。", at: CGPoint(x: 540, y: 355))
-        try await Task.sleep(for: .milliseconds(100))
-        try save(editor.testWindow.contentView!, directory.appendingPathComponent("editor.png"))
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            editor.testWindow.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(100))
+            let file = appearance == .aqua ? "editor.png" : "editor-dark.png"
+            try save(editor.testWindow.contentView!, directory.appendingPathComponent(file))
+        }
         editor.dismiss()
         let about = AboutWindow(pictureURL: URL(fileURLWithPath: "Resources/Appreciation.jpg")).testWindow
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {

@@ -66,6 +66,7 @@ extension Suite {
         check(editor.isEditing && !editor.testIsWriting, "disabled click keeps the draft")
         let field = editor.testField
         field.setSelectedRange(.init(location: 1, length: 2))
+        checkEditorAppearance(editor)
         let point = editor.insertionPoint
         check(point != nil, "single local selection is editable")
         check(editor.receive("新文字", at: point, select: false), "replace a multi-unit character")
@@ -95,6 +96,28 @@ extension Suite {
         try await draftDestinations()
     }
 
+    private static func checkEditorAppearance(_ editor: TranscriptEditor) {
+        let field = editor.testField
+        guard let scroll = field.enclosingScrollView else { fatalError("missing draft scroll view") }
+        check(scroll.drawsBackground && !field.drawsBackground, "one background covers the entire draft")
+        let text = field.string
+        let selection = field.selectedRange()
+        defer { editor.testWindow.appearance = nil }
+        // The app keeps the same editor alive across system appearance changes.
+        for name in [NSAppearance.Name.darkAqua, .aqua, .darkAqua] {
+            editor.testWindow.appearance = NSAppearance(named: name)
+            check(field.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == name,
+                  "draft inherits window appearance")
+            field.effectiveAppearance.performAsCurrentDrawingAppearance {
+                check(scroll.contentView.backgroundColor.usingColorSpace(.sRGB) ==
+                      NSColor.textBackgroundColor.usingColorSpace(.sRGB), "draft background follows \(name.rawValue)")
+                check(field.textColor?.usingColorSpace(.sRGB) == NSColor.textColor.usingColorSpace(.sRGB),
+                      "draft text follows \(name.rawValue)")
+            }
+            check(field.string == text && field.selectedRange() == selection, "appearance preserves draft and selection")
+        }
+    }
+
     private static func draftDestinations() async throws {
         let editor = TranscriptEditor()
         let input = FixtureInput()
@@ -107,14 +130,28 @@ extension Suite {
         check(buttons.map(\.title) == ["取消", "复制", "写入"], "three distinct buttons in draft")
         check(buttons.allSatisfy { $0.frame.minY == 10 && $0.frame.maxX <= editor.testWindow.frame.width },
               "draft buttons aligned within window")
-        editor.testField.selectAll(nil)
-        editor.testField.insertText("   ", replacementRange: editor.testField.selectedRange())
+        let field = editor.testField
+        let current = NSRange(location: NSNotFound, length: 0)
+        field.setMarkedText("hao", selectedRange: .init(location: 3, length: 0), replacementRange: current)
+        check(field.hasMarkedText() && !editor.testCanConfirm && !editor.testCanWrite,
+              "unfinished input method composition disables copy and write")
+        field.insertText("好", replacementRange: current)
+        check(field.string == draft + "好" && editor.testCanConfirm && editor.testCanWrite,
+              "committing a candidate restores draft actions")
+        field.selectAll(nil)
+        field.insertText("   ", replacementRange: field.selectedRange())
         check(!editor.testCanWrite && !editor.testCanConfirm, "blank draft cannot be written or copied")
-        editor.testField.selectAll(nil)
-        editor.testField.insertText(draft, replacementRange: editor.testField.selectedRange())
+        field.selectAll(nil)
+        field.insertText(draft, replacementRange: field.selectedRange())
         check(editor.testCanWrite, "typing enables write when target is still valid")
         _ = editor.receive("待插入", at: nil, select: false)
         check(!editor.testCanWrite, "resolve a pending segment before submitting a draft")
+        field.setMarkedText("wo", selectedRange: .init(location: 2, length: 0), replacementRange: current)
+        editor.commit()
+        check(!editor.testCanConfirm && editor.testPending == "待插入", "composition protects pending dictation")
+        field.setMarkedText("", selectedRange: .init(location: 0, length: 0), replacementRange: current)
+        check(field.string == draft && editor.testCanConfirm && !editor.testCanWrite,
+              "cancelling composition restores insert without enabling write")
         editor.cancel()
         await input.change(.available)
         try await wait("different input disables draft write") { !editor.testCanWrite }
