@@ -11,7 +11,9 @@
 | --- | --- | --- |
 | 丢弃本段，保留剪贴板 | 修改全文，支持长按中键继续听写 | 在当前光标处插入文字或替换选区，保留剪贴板 |
 
-[下载 macOS 版](https://github.com/Lingnorm/SuiSheng/releases/latest) · [使用说明](使用说明.md)
+[下载 macOS 版](https://github.com/Lingnorm/SuiSheng/releases/latest) · [使用说明](使用说明.md) · [从源码构建](#构建) · [GPL-3.0](LICENSE)
+
+适用于搭载 Apple 芯片、运行 macOS 26 或更高版本的 Mac。发布包包含应用、使用说明和对应源码。应用采用本地临时签名，未经过 Apple 公证。
 
 第一次打开「随声.app」时，请点击「允许访问」授权麦克风。关闭设置窗口后，随声会常驻菜单栏。识别在 Mac 上完成，首次使用某种语言时可能需要下载语言包。
 
@@ -155,3 +157,9 @@ npm install --prefix "$deps" --no-save --no-audit --no-fund electron@43.8.9 @cod
 - Sources/TranscriptEditor.swift 使用 [NSGlassEffectView](https://developer.apple.com/documentation/appkit/nsglasseffectview) 包裹草稿编辑区，负责续写和写回原选区。
 - Sources/AboutWindow.swift 显示作者留言和随应用打包的 Resources/Appreciation.jpg。
 - Tools/Icon.swift 在构建时绘制应用图标。
+
+## 开源许可
+
+Copyright © 2026 Lingnorm
+
+随声采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`）。你可以使用、研究、修改和分发随声。分发修改版时，须遵守同一许可证并按其要求提供相应源码。软件按现状提供，不附带任何担保。
